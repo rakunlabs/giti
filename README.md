@@ -1,0 +1,122 @@
+# giti
+
+[![License](https://img.shields.io/github/license/rakunlabs/giti?color=red&style=flat-square)](https://raw.githubusercontent.com/rakunlabs/giti/main/LICENSE)
+[![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/rakunlabs/giti/ci.yml?branch=main&logo=github&style=flat-square&label=ci)](https://github.com/rakunlabs/giti/actions)
+[![Release](https://img.shields.io/github/v/release/rakunlabs/giti?style=flat-square)](https://github.com/rakunlabs/giti/releases/latest)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust&style=flat-square)](https://www.rust-lang.org)
+
+A terminal Git client that puts the commit graph first. History is on top, with the diff and its files below, like in gitk.
+
+![Commit graph with branch and tag labels, and the diff of the selected commit below](docs/graph.png)
+
+## Install
+
+On Linux and macOS (x86-64 and arm64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | sh
+```
+
+This downloads the [latest release](https://github.com/rakunlabs/giti/releases/latest), checks its SHA-256 checksum and puts `giti` in `~/.local/bin`. If that folder isn't in your `PATH`, as on a new Mac, the script shows how to add it.
+
+To install for all users, or to choose a version:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | sudo env GITI_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GITI_VERSION=0.1.0 sh
+```
+
+You can also download an archive from the [releases page](https://github.com/rakunlabs/giti/releases), or build it with Rust 1.88 or newer:
+
+```sh
+cargo install --locked --git https://github.com/rakunlabs/giti
+```
+
+giti runs your own `git`, so it has to be in your `PATH`. It looks best in a terminal with 24-bit color.
+
+## Use
+
+```sh
+giti           # the repository in this folder
+giti ~/project # another one
+```
+
+Press `ctrl+p` for a searchable list of every command.
+
+![Searchable command list](docs/commands.png)
+
+### Move around
+
+| Key | Does |
+|---|---|
+| `j` `k` `g` `G` | Move down, up, to the top, to the bottom |
+| `tab` | Switch between the graph, the diff and the files |
+| `enter` | Show the diff in full screen |
+| `J` `K` `space` | Scroll the diff from the graph |
+| `[` `]` | Previous or next file |
+| `/` `n` `N` | Search messages, authors and SHAs |
+| `b` | Go to a branch or tag |
+| `H` `p` `c` | Go to HEAD, the parent or the child |
+| `y` | Copy the SHA |
+| `z` | Show lines between commits |
+| `+` `-` | Resize the graph. You can also drag the divider. |
+| `r` | Reload. Changes also show up by themselves. |
+| `q` | Quit |
+
+### Stage and commit
+
+Select `Uncommitted changes` or `Staged changes` at the top of the graph. `s` stages or unstages what has the focus:
+
+| Focus | `s` acts on |
+|---|---|
+| Graph | Everything |
+| Files | The selected file |
+| Diff | The hunk under the cursor |
+| Diff, after selecting lines with `v` | Only those lines |
+
+`C` commits and `A` amends the last commit. Both open your editor and run your hooks and signing as usual.
+
+![Selected lines in the diff of uncommitted changes](docs/stage.png)
+
+### Branches and remotes
+
+| Key | Does |
+|---|---|
+| `o` | Check out a branch or tag |
+| `B` `D` | Create or delete a branch |
+| `m` | Merge into the current branch |
+| `S` `U` | Stash all changes, show stashes |
+| `f` `u` `P` | Fetch, pull, push |
+
+Cherry-pick, and continuing or aborting a merge or rebase, are in the command list.
+
+giti asks before it deletes a branch, drops a stash, aborts a merge or force pushes. A force push only replaces the remote commits it showed you. If someone pushed in the meantime, it fails.
+
+### Symbols
+
+| Symbol | Commit |
+|---|---|
+| `■` | Ordinary commit |
+| `▣` | HEAD |
+| `▦` | Merge |
+| `□` | Changes you haven't committed |
+
+## Not there yet
+
+- Resolving conflicts. Edit the files in your editor, stage them with `s`, then continue from the command list.
+- Creating tags, and deleting tags or remote branches.
+- Windows binaries.
+
+## Develop
+
+```sh
+cargo run -- ~/project
+cargo test
+cargo clippy --all-targets
+```
+
+To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and push a matching tag such as `v0.1.0`. GitHub Actions builds the binaries and publishes the release.
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,858 @@
+//! Drawing. The layout follows gitk: history on top, the diff and its files below.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Widget};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::app::{App, Areas, Focus, Picker, Prompt};
+use crate::git::{DetailLine, LineKind, Ref, RefKind};
+use crate::graph::Row;
+
+const BACKGROUND: Color = Color::from_u32(0x0a0a0a);
+const PANEL: Color = Color::from_u32(0x141414);
+const ELEMENT: Color = Color::from_u32(0x1e1e1e);
+const SELECTED: Color = Color::from_u32(0x2a2a2a);
+const BORDER: Color = Color::from_u32(0x484848);
+const TEXT: Color = Color::from_u32(0xeeeeee);
+const MUTED: Color = Color::from_u32(0x808080);
+const PRIMARY: Color = Color::from_u32(0xfab283);
+const GREEN: Color = Color::from_u32(0x7fd88f);
+const RED: Color = Color::from_u32(0xe06c75);
+const YELLOW: Color = Color::from_u32(0xe5c07b);
+const CYAN: Color = Color::from_u32(0x56b6c2);
+const ADDED: Color = Color::from_u32(0x15251c);
+const DELETED: Color = Color::from_u32(0x2d191d);
+const TAG: Color = Color::from_u32(0x5c4813);
+const TAG_TEXT: Color = Color::from_u32(0xffe08a);
+const PICKED: Color = Color::from_u32(0x40342b);
+
+const LANES: [Color; crate::graph::COLORS as usize] = [
+    PRIMARY,
+    Color::from_u32(0x5c9cf5),
+    Color::from_u32(0x9d7cd8),
+    Color::from_u32(0x7fd88f),
+    Color::from_u32(0xe06c75),
+    Color::from_u32(0x56b6c2),
+    Color::from_u32(0xe5c07b),
+    Color::from_u32(0xd787af),
+];
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let buf = frame.buffer_mut();
+    buf.set_style(area, Style::new().bg(BACKGROUND).fg(TEXT));
+    if area.width < 24 || area.height < 8 {
+        app.areas = Areas::default();
+        if !area.is_empty() {
+            let text = "Terminal is too small";
+            buf.set_stringn(area.x, area.y, text, area.width.into(), MUTED);
+        }
+        return;
+    }
+
+    let [main, footer] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+    app.areas.main = main;
+    let (top, divider, bottom) = if app.zoom {
+        (Rect::ZERO, Rect::ZERO, main)
+    } else {
+        let room = main.height - 1;
+        let height = (u32::from(room) * u32::from(app.split) / 1000) as u16;
+        let [top, divider, bottom] = Layout::vertical([
+            Constraint::Length(height.clamp(3, room - 3)),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(main);
+        (top, divider, bottom)
+    };
+    app.areas.divider = divider;
+    let files_width = if area.width >= 100 {
+        (area.width / 4).clamp(28, 48)
+    } else {
+        0
+    };
+    let [diff, files] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(files_width)]).areas(bottom);
+
+    draw_graph(buf, app, top);
+    draw_divider(buf, divider, app.dragging);
+    draw_diff(buf, app, diff);
+    draw_files(buf, app, files);
+    let cursor = draw_footer(buf, app, footer);
+    let cursor = match (&app.prompt, &app.picker) {
+        (Some(prompt), _) => Some(draw_prompt(buf, prompt, area)),
+        (None, Some(picker)) => Some(draw_picker(buf, picker, area)),
+        (None, None) => cursor,
+    };
+    if let Some(cursor) = cursor {
+        frame.set_cursor_position(cursor);
+    }
+}
+
+fn draw_divider(buf: &mut Buffer, area: Rect, dragging: bool) {
+    let color = if dragging { PRIMARY } else { BORDER };
+    let grip = area.width / 2 - 3.min(area.width / 2);
+    for x in 0..area.width {
+        let (line, color) = match x.checked_sub(grip) {
+            Some(0..6) if !dragging => ("━", MUTED),
+            Some(0..6) => ("━", color),
+            _ => ("─", color),
+        };
+        buf.set_string(area.x + x, area.y, line, color);
+    }
+}
+
+fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
+    let resized = app.areas.graph.height != area.height;
+    app.areas.graph = area;
+    if area.is_empty() {
+        return;
+    }
+    if resized {
+        // Keeps the selection on screen, without cancelling a pending jump.
+        let height = app.visible_commits();
+        let lowest = (app.selected + 1).saturating_sub(height);
+        app.offset = app.offset.clamp(lowest, app.selected.max(lowest));
+    }
+    if app.commits.is_empty() {
+        let text = if app.loading {
+            "Loading history…"
+        } else {
+            "No commits yet"
+        };
+        buf.set_string(area.x + 2, area.y, text, MUTED);
+        return;
+    }
+
+    let author_width = if area.width >= 80 { 18 } else { 0 };
+    let date_width = if area.width >= 60 { 10 } else { 0 };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let end = (app.offset + app.visible_commits()).min(app.commits.len());
+    let query = app.search.query.as_str();
+
+    let lines = (area.y..area.bottom()).step_by(app.row_height());
+    for (y, i) in lines.zip(app.offset..end) {
+        let (commit, row) = (&app.commits[i], &app.rows[i]);
+        let selected = i == app.selected;
+        let line = Rect::new(area.x, y, area.width, 1);
+        if selected {
+            buf.set_style(line, Style::new().bg(SELECTED));
+            let bar = if app.focus == Focus::Graph {
+                PRIMARY
+            } else {
+                BORDER
+            };
+            buf.set_string(area.x, y, "┃", bar);
+        }
+
+        let limit = area.width / 3;
+        if !app.compact && y + 1 < area.bottom() {
+            for (cell, color) in row.continuing() {
+                if cell < usize::from(limit) {
+                    let x = area.x + 2 + cell as u16;
+                    buf.set_string(x, y + 1, "│", LANES[usize::from(color)]);
+                }
+            }
+        }
+        let mut spans = graph_spans(row, commit, app.refs.head.as_deref(), limit);
+        spans.push(Span::raw("  "));
+        let refs = app.refs.by_oid.get(&commit.oid);
+        let mut refs: Vec<&Ref> = refs.into_iter().flatten().collect();
+        refs.sort_by_key(|r| (!r.current, r.kind == RefKind::Remote));
+        // The first tag comes right after the first branch, so it's rarely hidden.
+        if let Some(tag) = refs
+            .iter()
+            .position(|r| r.kind == RefKind::Tag)
+            .filter(|i| *i > 1)
+        {
+            refs[1..=tag].rotate_right(1);
+        }
+        // Labels may take half the row, so the subject stays readable.
+        let mut room = usize::from(area.width.saturating_sub(author_width + date_width)) / 2;
+        for (n, r) in refs.iter().enumerate() {
+            let label = ref_span(r, LANES[usize::from(row.color)]);
+            if n > 0 && label.width() + 1 > room {
+                let more = format!(" +{} ", refs.len() - n);
+                spans.push(Span::styled(more, Style::new().fg(TEXT).bg(BORDER)));
+                spans.push(Span::raw(" "));
+                break;
+            }
+            room = room.saturating_sub(label.width() + 1);
+            spans.push(label);
+            spans.push(Span::raw(" "));
+        }
+        if app.refs.branch.is_none() && app.refs.head.as_ref() == Some(&commit.oid) {
+            let style = Style::new().fg(BACKGROUND).bg(TEXT);
+            spans.push(Span::styled(" HEAD ", style));
+            spans.push(Span::raw(" "));
+        }
+
+        let found = !query.is_empty() && app.search.matches.binary_search(&i).is_ok();
+        let style = if commit.is_local_changes() {
+            Style::new().fg(YELLOW)
+        } else if !query.is_empty() && !found {
+            Style::new().fg(MUTED)
+        } else {
+            Style::new().fg(TEXT)
+        };
+        let style = if selected {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        };
+        spans.push(Span::styled(commit.subject.as_str(), style));
+        if commit.is_local_changes() {
+            let count = if commit.oid == crate::git::INDEX {
+                app.status.staged
+            } else {
+                app.status.unstaged + app.status.untracked
+            };
+            spans.push(Span::styled(format!("  {count}"), MUTED));
+        }
+
+        let side = author_width + date_width;
+        let left = Rect::new(area.x + 2, y, area.width.saturating_sub(side + 4), 1);
+        Line::from(spans).render(left, buf);
+        if commit.is_local_changes() {
+            continue;
+        }
+        let right = area.right().saturating_sub(side + 1);
+        if author_width > 0 {
+            let name = fit(&commit.author, usize::from(author_width) - 2);
+            buf.set_string(right, y, name, MUTED);
+        }
+        if date_width > 0 {
+            let age = format!("{:>9}", age(now - commit.time));
+            buf.set_string(right + author_width, y, age, MUTED);
+        }
+    }
+}
+
+fn graph_spans<'a>(
+    row: &Row,
+    commit: &crate::git::Commit,
+    head: Option<&str>,
+    limit: u16,
+) -> Vec<Span<'a>> {
+    let limit = usize::from(limit).max(3);
+    let mut spans: Vec<Span> = Vec::with_capacity(row.cells.len().min(limit) + 1);
+    for (i, cell) in row.cells.iter().enumerate().take(limit) {
+        let (glyph, color) = if i == row.node {
+            let glyph = if commit.is_local_changes() {
+                "□"
+            } else if head == Some(commit.oid.as_str()) {
+                "▣"
+            } else if commit.parents.len() > 1 {
+                "▦"
+            } else {
+                "■"
+            };
+            (glyph, row.color)
+        } else {
+            (cell.glyph(), cell.color)
+        };
+        spans.push(Span::styled(glyph, LANES[usize::from(color)]));
+    }
+    if row.cells.len() > limit {
+        spans.push(Span::styled("…", MUTED));
+    }
+    spans
+}
+
+fn ref_span(r: &Ref, lane: Color) -> Span<'static> {
+    let style = match r.kind {
+        _ if r.current => Style::new()
+            .fg(BACKGROUND)
+            .bg(lane)
+            .add_modifier(Modifier::BOLD),
+        RefKind::Local => Style::new().fg(lane).bg(ELEMENT),
+        RefKind::Remote => Style::new().fg(MUTED).bg(ELEMENT),
+        RefKind::Tag => Style::new().fg(TAG_TEXT).bg(TAG),
+    };
+    Span::styled(format!(" {} ", fit(&r.name, 32)), style)
+}
+
+fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
+    buf.set_style(area, Style::new().bg(PANEL));
+    let inner = padded(area);
+    app.areas.diff = inner;
+    draw_focus(buf, area, app.focus == Focus::Diff);
+    let detail = match app.current_detail() {
+        Some(Ok(detail)) => detail,
+        Some(Err(error)) => {
+            buf.set_stringn(inner.x, inner.y, error, inner.width.into(), RED);
+            return;
+        }
+        None => return,
+    };
+    let last_number = detail.lines.iter().filter_map(|l| l.old.max(l.new)).max();
+    let digits = last_number.unwrap_or(0).to_string().len().max(3);
+    let picked = app.line_selection();
+    let visible = detail.lines.iter().enumerate().skip(app.diff_scroll);
+    for (y, (i, line)) in (inner.y..inner.bottom()).zip(visible) {
+        let row = Rect::new(inner.x, y, inner.width, 1);
+        draw_detail_line(buf, row, line, digits, app.diff_column);
+        if picked.is_some_and(|(first, last)| (first..=last).contains(&i)) {
+            buf.set_style(row, Style::new().bg(PICKED));
+        } else if app.focus == Focus::Diff && i == app.diff_cursor {
+            buf.set_style(row, Style::new().bg(BORDER));
+        }
+    }
+}
+
+fn draw_detail_line(buf: &mut Buffer, row: Rect, line: &DetailLine, digits: usize, column: usize) {
+    let (color, background) = match line.kind {
+        LineKind::Add => (GREEN, Some(ADDED)),
+        LineKind::Delete => (RED, Some(DELETED)),
+        LineKind::File => (TEXT, Some(SELECTED)),
+        LineKind::Hunk => (CYAN, None),
+        LineKind::Meta | LineKind::Note => (MUTED, None),
+        LineKind::Context | LineKind::Message | LineKind::Blank => (TEXT, None),
+    };
+    if let Some(background) = background {
+        buf.set_style(row, Style::new().bg(background));
+    }
+    let width = usize::from(row.width);
+    let sign = match line.kind {
+        LineKind::Add => "+",
+        LineKind::Delete => "-",
+        LineKind::Context => " ",
+        LineKind::File => {
+            let style = Style::new().fg(color).add_modifier(Modifier::BOLD);
+            buf.set_stringn(row.x + 1, row.y, &line.text, width.saturating_sub(1), style);
+            return;
+        }
+        LineKind::Meta => {
+            let (label, value) = line.text.split_at_checked(11).unwrap_or(("", &line.text));
+            let (x, _) = buf.set_stringn(row.x, row.y, label, width, MUTED);
+            let color = if label.starts_with("commit ") {
+                PRIMARY
+            } else {
+                TEXT
+            };
+            buf.set_stringn(x, row.y, value, usize::from(row.right() - x), color);
+            return;
+        }
+        _ => {
+            buf.set_stringn(row.x, row.y, &line.text, width, color);
+            return;
+        }
+    };
+    let number = |n: Option<u32>| n.map_or(String::new(), |n| n.to_string());
+    let gutter = format!(
+        "{:>digits$} {:>digits$} ",
+        number(line.old),
+        number(line.new)
+    );
+    let (x, _) = buf.set_stringn(row.x, row.y, gutter, width, BORDER);
+    let (x, _) = buf.set_stringn(x, row.y, sign, usize::from(row.right() - x), color);
+    if x < row.right() {
+        let text: String = line.text.chars().skip(column).collect();
+        buf.set_stringn(x + 1, row.y, text, usize::from(row.right() - x - 1), color);
+    }
+}
+
+fn draw_files(buf: &mut Buffer, app: &mut App, area: Rect) {
+    app.areas.files = Rect::ZERO;
+    if area.is_empty() {
+        if app.focus == Focus::Files {
+            app.focus = Focus::Diff;
+        }
+        return;
+    }
+    let inner = padded(area);
+    let [title, list] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(inner);
+    app.areas.files = list;
+    draw_focus(buf, area, app.focus == Focus::Files);
+    let Some(Ok(detail)) = app.current_detail() else {
+        return;
+    };
+
+    let added: usize = detail.files.iter().map(|f| f.added).sum();
+    let deleted: usize = detail.files.iter().map(|f| f.deleted).sum();
+    let bold = Style::new().fg(TEXT).add_modifier(Modifier::BOLD);
+    Line::from(vec![
+        Span::styled("Files ", bold),
+        Span::styled(detail.files.len().to_string(), MUTED),
+        Span::styled(format!("  +{added}"), GREEN),
+        Span::styled(format!(" -{deleted}"), RED),
+    ])
+    .render(title, buf);
+
+    let current = app.current_file();
+    let height = usize::from(list.height).max(1);
+    let offset = (current.unwrap_or(0) + 1).saturating_sub(height);
+    for (y, i) in (list.y..list.bottom()).zip(offset..detail.files.len()) {
+        let file = &detail.files[i];
+        if current == Some(i) {
+            buf.set_style(
+                Rect::new(list.x, y, list.width, 1),
+                Style::new().bg(SELECTED),
+            );
+        }
+        let color = match file.status {
+            'A' | '?' => GREEN,
+            'D' | 'U' => RED,
+            'R' => CYAN,
+            _ => YELLOW,
+        };
+        buf.set_string(list.x, y, file.status.to_string(), color);
+        let counts = format!("+{} -{}", file.added, file.deleted);
+        let counts_width = counts.len() as u16;
+        let room = usize::from(list.width.saturating_sub(counts_width + 3));
+        buf.set_string(list.x + 2, y, fit_end(&file.path, room), TEXT);
+        if list.width > counts_width {
+            buf.set_string(list.right() - counts_width, y, counts, MUTED);
+        }
+    }
+    app.areas.files_offset = offset;
+}
+
+/// Returns where the cursor goes while a search is being typed.
+fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) -> Option<(u16, u16)> {
+    buf.set_style(area, Style::new().bg(ELEMENT));
+    let width = usize::from(area.width);
+    if app.search.typing || !app.search.query.is_empty() {
+        let (x, _) = buf.set_stringn(area.x + 1, area.y, "/ ", width, PRIMARY);
+        let room = usize::from(area.width / 2);
+        let query = fit_end(&app.search.query, room);
+        let (x, _) = buf.set_stringn(x, area.y, query, room, TEXT);
+        let found = &app.search.matches;
+        let position = found.binary_search(&app.selected).map_or(0, |i| i + 1);
+        let hint = if app.search.typing {
+            "enter keep  esc clear"
+        } else {
+            "n next  N previous  esc clear"
+        };
+        let text = format!("{position}/{}   {hint} ", found.len());
+        draw_right(buf, area, x + 1, &text);
+        return app.search.typing.then_some((x, area.y));
+    }
+
+    let root = app.repo.root();
+    let name = root.file_name().unwrap_or(root.as_os_str());
+    let branch = app.refs.branch.as_deref().unwrap_or("detached");
+    let mut spans = vec![
+        Span::styled(
+            format!(" {} ", name.to_string_lossy()),
+            Style::new()
+                .fg(BACKGROUND)
+                .bg(PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {}", fit(branch, 32)), TEXT),
+    ];
+    if let Some(upstream) = &app.refs.upstream {
+        if upstream.ahead > 0 {
+            spans.push(Span::styled(format!(" ↑{}", upstream.ahead), GREEN));
+        }
+        if upstream.behind > 0 {
+            spans.push(Span::styled(format!(" ↓{}", upstream.behind), YELLOW));
+        }
+    }
+    if let Some(name) = app.refs.unfinished {
+        spans.push(Span::styled(format!("  {name} in progress"), YELLOW));
+    }
+    if let Some(error) = &app.error {
+        let line = error.lines().next().unwrap_or("git failed");
+        spans.push(Span::styled(format!("  {line}"), RED));
+    } else if let Some(notice) = &app.notice {
+        spans.push(Span::styled(format!("  {notice}"), GREEN));
+    } else {
+        let count = app.commits.len() - app.local_rows();
+        let more = if app.loading { "…" } else { "" };
+        spans.push(Span::styled(format!("  {count}{more} commits"), MUTED));
+    }
+    let line = Line::from(spans);
+    let end = area.x + (line.width() as u16).min(area.width);
+    line.render(area, buf);
+    let hint = if !app.local_selected() {
+        "o checkout  m merge  u pull  P push  / search  ctrl+p commands ".to_owned()
+    } else {
+        let verb = if app.commits[app.selected].oid == crate::git::INDEX {
+            "unstage"
+        } else {
+            "stage"
+        };
+        let what = match app.focus {
+            Focus::Graph => "all",
+            Focus::Files => "file",
+            Focus::Diff if app.diff_anchor.is_some() => "lines",
+            Focus::Diff => "hunk",
+        };
+        format!("tab focus  s {verb} {what}  v select lines  C commit  ctrl+p commands ")
+    };
+    draw_right(buf, area, end + 1, &hint);
+    None
+}
+
+fn draw_right(buf: &mut Buffer, area: Rect, from: u16, text: &str) {
+    let width = text.width() as u16;
+    if from + width <= area.right() {
+        buf.set_string(area.right() - width, area.y, text, MUTED);
+    }
+}
+
+fn draw_prompt(buf: &mut Buffer, prompt: &Prompt, area: Rect) -> (u16, u16) {
+    let inner = draw_dialog(buf, area, 5, &prompt.title);
+    let y = inner.y + 2;
+    let text = fit_end(&prompt.text, usize::from(inner.width).saturating_sub(1));
+    let (x, _) = buf.set_stringn(inner.x, y, text, inner.width.into(), PRIMARY);
+    (x, y)
+}
+
+/// Draws an empty dialog with a title and returns the space inside its padding.
+fn draw_dialog(buf: &mut Buffer, area: Rect, height: u16, title: &str) -> Rect {
+    let width = area.width.saturating_sub(4).min(64);
+    let height = area.height.saturating_sub(2).min(height);
+    let dialog = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 4,
+        width,
+        height,
+    );
+    buf.set_style(area, Style::new().add_modifier(Modifier::DIM));
+    Clear.render(dialog, buf);
+    buf.set_style(dialog, Style::new().bg(PANEL).fg(TEXT));
+    let inner = Rect::new(
+        dialog.x + 2,
+        dialog.y + 1,
+        width.saturating_sub(4),
+        height.saturating_sub(2),
+    );
+    let bold = Style::new().fg(TEXT).add_modifier(Modifier::BOLD);
+    let title = fit(title, usize::from(inner.width).saturating_sub(5));
+    let (end, _) = buf.set_stringn(inner.x, inner.y, title, inner.width.into(), bold);
+    draw_right(buf, inner, end, "esc");
+    inner
+}
+
+fn draw_picker(buf: &mut Buffer, picker: &Picker, area: Rect) -> (u16, u16) {
+    let height = (picker.items.len() + 6).min(20) as u16;
+    let inner = draw_dialog(buf, area, height, &picker.title);
+    let [_, input, list] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(2),
+        Constraint::Fill(1),
+    ])
+    .areas(inner);
+
+    let mut cursor = input.x;
+    if picker.query.is_empty() {
+        buf.set_stringn(input.x, input.y, "Search", input.width.into(), MUTED);
+    } else {
+        let query = fit_end(&picker.query, usize::from(input.width).saturating_sub(1));
+        (cursor, _) = buf.set_stringn(input.x, input.y, query, input.width.into(), PRIMARY);
+    }
+
+    if picker.shown.is_empty() && !list.is_empty() {
+        buf.set_stringn(list.x, list.y, "No results", list.width.into(), MUTED);
+    }
+    let offset = (picker.selected + 1).saturating_sub(list.height.into());
+    let shown = picker.shown.iter().enumerate().skip(offset);
+    for (y, (n, &i)) in (list.y..list.bottom()).zip(shown) {
+        let item = &picker.items[i];
+        let selected = n == picker.selected;
+        let (label, hint) = if selected {
+            let row = Rect::new(list.x - 1, y, list.width + 2, 1);
+            buf.set_style(row, Style::new().bg(PRIMARY));
+            (BACKGROUND, BACKGROUND)
+        } else {
+            (TEXT, MUTED)
+        };
+        let hint_width = item.hint.width() as u16;
+        let room = usize::from(list.width.saturating_sub(hint_width + 1));
+        buf.set_string(list.x, y, fit(&item.label, room), label);
+        if list.width > hint_width {
+            buf.set_string(list.right() - hint_width, y, &item.hint, hint);
+        }
+    }
+    (cursor, input.y)
+}
+
+fn padded(area: Rect) -> Rect {
+    Rect::new(
+        area.x + 2.min(area.width),
+        area.y,
+        area.width.saturating_sub(3),
+        area.height,
+    )
+}
+
+fn draw_focus(buf: &mut Buffer, area: Rect, focused: bool) {
+    if area.is_empty() {
+        return;
+    }
+    let color = if focused { PRIMARY } else { ELEMENT };
+    for y in area.top()..area.bottom() {
+        buf.set_string(area.x, y, "┃", color);
+    }
+}
+
+/// Shortens text to `width` columns, keeping the start.
+fn fit(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let kept = take_width(text.chars(), width.saturating_sub(1));
+    kept.chain(['…']).take(width).collect()
+}
+
+/// Shortens text to `width` columns, keeping the end.
+fn fit_end(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let kept: Vec<char> = take_width(text.chars().rev(), width.saturating_sub(1)).collect();
+    let mark = (width > 0).then_some('…');
+    mark.into_iter().chain(kept.into_iter().rev()).collect()
+}
+
+fn take_width(chars: impl Iterator<Item = char>, width: usize) -> impl Iterator<Item = char> {
+    chars
+        .scan(0, |used, c| {
+            *used += c.width().unwrap_or(0);
+            Some((*used, c))
+        })
+        .take_while(move |(used, _)| *used <= width)
+        .map(|(_, c)| c)
+}
+
+fn age(seconds: i64) -> String {
+    let units = [
+        (31_536_000, "y"),
+        (2_592_000, "mo"),
+        (604_800, "w"),
+        (86_400, "d"),
+        (3_600, "h"),
+        (60, "m"),
+    ];
+    match units.iter().find(|(size, _)| seconds >= *size) {
+        Some((size, unit)) => format!("{}{unit} ago", seconds / size),
+        None => "now".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Event;
+    use crate::git::{Commit, Detail, Refs, Repo, Status};
+    use crossterm::event::{Event as Input, KeyCode, KeyEvent};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn commit(oid: &str, parents: &[&str], subject: &str) -> Commit {
+        Commit {
+            oid: oid.repeat(40),
+            parents: parents.iter().map(|p| p.repeat(40)).collect(),
+            author: "Ada".into(),
+            time: 0,
+            subject: subject.into(),
+        }
+    }
+
+    /// Feeds events by hand, so the background threads never run.
+    fn app() -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status();
+        assert!(init.unwrap().success());
+        let (sender, _) = std::sync::mpsc::channel();
+        let mut app = App::new(Repo::open(dir.path()).unwrap(), sender);
+        let main = Ref {
+            name: "main".into(),
+            kind: RefKind::Local,
+            current: true,
+            oid: "a".repeat(40),
+        };
+        app.handle(Event::Refs(
+            0,
+            Refs {
+                head: Some(main.oid.clone()),
+                branch: Some("main".into()),
+                all: vec![main.clone()],
+                by_oid: [(main.oid.clone(), vec![main])].into(),
+                ..Refs::default()
+            },
+        ));
+        app.handle(Event::Commits(
+            0,
+            vec![
+                commit("a", &["b", "c"], "Merge search"),
+                commit("c", &["d"], "Add search"),
+                commit("b", &["d"], "Fix parser"),
+                commit("d", &[], "First"),
+            ],
+        ));
+        (app, dir)
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = buffer.content().chunks(width.into());
+        rows.map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect()
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            };
+            app.handle(Event::Input(Input::Key(KeyEvent::from(code))));
+        }
+    }
+
+    #[test]
+    fn shows_the_graph_with_labels() {
+        let (mut app, _dir) = app();
+        press(&mut app, "z");
+        let rows = screen(&mut app, 100, 20);
+        assert!(
+            rows[0].starts_with("┃ ▣─┐   main  Merge search"),
+            "{}",
+            rows[0]
+        );
+        assert!(rows[1].starts_with("  │ │   "), "{}", rows[1]);
+        assert!(rows[3].starts_with("  │ │   "), "{}", rows[3]);
+        assert!(rows[6].starts_with("  ■─┘  First"), "{}", rows[6]);
+        press(&mut app, "z");
+        let rows = screen(&mut app, 100, 20);
+        assert!(rows[1].starts_with("  │ ■  Add search"), "{}", rows[1]);
+    }
+
+    #[test]
+    fn many_tags_are_summed_up() {
+        let (mut app, _dir) = app();
+        let oid = app.commits[0].oid.clone();
+        let labels = app.refs.by_oid.get_mut(&oid).unwrap();
+        labels.extend((1..=9).map(|n| Ref {
+            name: format!("v1.0.{n}"),
+            kind: RefKind::Tag,
+            current: false,
+            oid: oid.clone(),
+        }));
+        let row = &screen(&mut app, 100, 20)[0];
+        assert!(
+            row.contains(" main   v1.0.1   v1.0.2   v1.0.3   +6  Merge search"),
+            "{row}"
+        );
+    }
+
+    #[test]
+    fn local_changes_sit_above_head_without_moving_the_selection() {
+        let (mut app, _dir) = app();
+        screen(&mut app, 100, 20);
+        press(&mut app, "j");
+        let status = Status {
+            staged: 1,
+            unstaged: 2,
+            untracked: 0,
+        };
+        app.handle(poll(&app, status));
+        let rows = screen(&mut app, 100, 20);
+        assert!(rows[0].contains("□  Uncommitted changes  2"));
+        assert!(rows[1].contains("□  Staged changes  1"));
+        assert_eq!(app.commits[app.selected].subject, "Add search");
+        app.select(1);
+        app.handle(poll(&app, Status::default()));
+        assert_eq!(app.commits[app.selected].subject, "Merge search");
+    }
+
+    fn poll(app: &App, status: Status) -> Event {
+        // Loading history counts as one change.
+        Event::Poll(1, app.refs.clone(), status)
+    }
+
+    #[test]
+    fn the_divider_can_be_dragged() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (mut app, _dir) = app();
+        screen(&mut app, 100, 40);
+        let from = app.areas.divider.y;
+        for (kind, row) in [
+            (MouseEventKind::Down(MouseButton::Left), from),
+            (MouseEventKind::Drag(MouseButton::Left), 25),
+            (MouseEventKind::Up(MouseButton::Left), 25),
+            (MouseEventKind::Drag(MouseButton::Left), 30),
+        ] {
+            app.handle(Event::Input(Input::Mouse(MouseEvent {
+                kind,
+                column: 5,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })));
+        }
+        let rows = screen(&mut app, 100, 40);
+        assert_eq!(app.areas.divider.y, 25);
+        assert!(rows[25].starts_with("────"));
+        press(&mut app, "-");
+        screen(&mut app, 100, 40);
+        assert_eq!(app.areas.divider.y, 24);
+    }
+
+    #[test]
+    fn search_moves_between_matches() {
+        let (mut app, _dir) = app();
+        screen(&mut app, 100, 20);
+        press(&mut app, "/search\n");
+        assert_eq!((app.selected, app.search.matches.len()), (0, 2));
+        press(&mut app, "n");
+        assert_eq!(app.selected, 1);
+        press(&mut app, "n");
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn branch_picker_jumps_to_the_branch() {
+        let (mut app, _dir) = app();
+        press(&mut app, "Gbmai");
+        assert!(
+            screen(&mut app, 100, 24)
+                .iter()
+                .any(|r| r.contains("current"))
+        );
+        press(&mut app, "\n");
+        assert_eq!(app.selected, 0);
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn every_size_draws() {
+        let (mut app, _dir) = app();
+        app.detail = Some((
+            app.commits[0].oid.clone(),
+            Ok(Detail::with_line(LineKind::Add, "日本語 text")),
+        ));
+        for keys in ["", "\n", "?", "\n", "abc", "\nBname"] {
+            press(&mut app, keys);
+            for width in [1, 5, 23, 24, 30, 59, 60, 80, 100, 200] {
+                for height in [1, 7, 8, 9, 24] {
+                    screen(&mut app, width, height);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_is_shortened_by_width() {
+        assert_eq!(fit("abcdef", 4), "abc…");
+        assert_eq!(fit_end("src/main.rs", 8), "…main.rs");
+        assert_eq!(fit("日本語", 4), "日…");
+        assert_eq!(fit("abc", 0), "");
+    }
+}

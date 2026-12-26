@@ -1,0 +1,26 @@
+[package]
+name = "giti"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A terminal Git client that puts the commit graph first"
+license = "MIT"
+repository = "https://github.com/rakunlabs/giti"
+
+[dependencies]
+anyhow = "1"
+crossterm = { version = "0.29", features = ["osc52"] }
+nucleo-matcher = "0.3"
+ratatui = "0.30"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
