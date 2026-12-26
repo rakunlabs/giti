@@ -726,6 +726,7 @@ mod tests {
         let merge = Command::new("git")
             .arg("-C")
             .arg(path)
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
             .args(["merge", "feat"])
             .output()
             .unwrap();
