@@ -58,33 +58,48 @@ impl Session {
         self.root.path().join("work")
     }
 
-    /// Handles events and terminal operations until nothing is left to do.
+    /// Handles events and terminal operations until the app shows the current state.
     fn settle(&mut self) {
-        let mut polled = false;
+        // Whether the status and the diff have arrived since the last change.
+        let (mut polled, mut fresh) = (false, false);
         loop {
             if let Some(operation) = self.app.terminal.take() {
                 let lock = self.app.repo.lock();
-                let output = self
-                    .app
-                    .repo
-                    .command(&operation)
-                    .env("GIT_EDITOR", "true")
-                    .output()
-                    .unwrap();
+                let mut command = self.app.repo.command(&operation);
+                let output = command.env("GIT_EDITOR", "true").output().unwrap();
                 drop(lock);
                 self.app.finish(operation, output.status.success());
+                (polled, fresh) = (false, false);
             }
             self.app.request_detail();
-            if !self.app.loading && !self.app.running && !self.app.busy && polled {
+            let idle = !self.app.loading && !self.app.running && !self.app.busy;
+            // Commits never change, so any diff of the selected one will do.
+            let shown =
+                fresh || (!self.app.local_selected() && self.app.current_detail().is_some());
+            if idle && polled && shown {
                 return;
             }
-            if !self.app.loading && !self.app.running && !polled {
+            if idle && !polled {
                 let _ = self.app.wake.send(());
             }
             let event = self.events.recv_timeout(Duration::from_secs(10)).unwrap();
             let epoch = self.app.epoch.load(Ordering::Relaxed);
-            polled = matches!(&event, Event::Poll(e, ..) if *e == epoch);
+            let selected = self.app.commits.get(self.app.selected);
+            match &event {
+                Event::Poll(e, ..) if *e == epoch => polled = true,
+                Event::Detail(e, oid, _) if *e == epoch => {
+                    fresh = selected.is_some_and(|c| c.oid == *oid);
+                }
+                _ => {}
+            }
+            let selected = selected.map(|c| c.oid.clone());
             self.app.handle(event);
+            if self.app.epoch.load(Ordering::Relaxed) != epoch {
+                (polled, fresh) = (false, false);
+            }
+            if self.app.commits.get(self.app.selected).map(|c| &c.oid) != selected.as_ref() {
+                fresh = false;
+            }
         }
     }
 
