@@ -97,10 +97,11 @@ fn run_in_terminal(
     execute!(stdout(), DisableMouseCapture)?;
     ratatui::restore();
     // Ctrl+C should stop git or a hook, not giti.
-    #[cfg(unix)]
     let interrupt = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::default())?;
     println!("git {}", operation.args.join(" "));
+    let lock = repo.lock();
     let status = repo.command(operation).status();
+    drop(lock);
     let succeeded = matches!(&status, Ok(status) if status.success());
     if !succeeded {
         if let Err(e) = status {
@@ -112,7 +113,6 @@ fn run_in_terminal(
         );
         let _ = stdin().read_line(&mut String::new());
     }
-    #[cfg(unix)]
     signal_hook::low_level::unregister(interrupt);
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;

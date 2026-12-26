@@ -6,17 +6,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{
-    Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
-};
+use crossterm::event::{Event as Input, KeyEventKind};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 
-use crate::git::{Commit, Detail, INDEX, Operation, RefKind, Refs, Repo, Status, WORKTREE};
+use crate::git::{
+    Commit, Detail, INDEX, Operation, RefKind, Refs, Repo, Resolution, Status, WORKTREE,
+};
 use crate::graph::{Layout, Row};
 
+mod input;
 mod operations;
 
 const POLL: Duration = Duration::from_secs(2);
@@ -57,7 +57,10 @@ pub enum Command {
     Amend,
     Checkout,
     NewBranch,
-    DeleteBranch,
+    Delete,
+    Tag,
+    PushTag,
+    Resolve,
     Merge,
     CherryPick,
     Continue,
@@ -91,7 +94,10 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Amend, "Amend last commit", "A"),
     (Command::Checkout, "Check out branch or tag", "o"),
     (Command::NewBranch, "Create branch here", "B"),
-    (Command::DeleteBranch, "Delete branch", "D"),
+    (Command::Delete, "Delete branch or tag", "D"),
+    (Command::Tag, "Create tag here", "T"),
+    (Command::PushTag, "Push tag", ""),
+    (Command::Resolve, "Resolve conflict", "x"),
     (Command::Merge, "Merge into current branch", "m"),
     (Command::CherryPick, "Cherry-pick this commit", ""),
     (Command::Continue, "Continue merge or rebase", ""),
@@ -112,6 +118,7 @@ pub enum Action {
     Run(Command),
     Goto(String),
     Operate(Operation),
+    Resolve(String, Resolution),
     Menu(String, Vec<(String, Action)>),
     Cancel,
 }
@@ -121,6 +128,10 @@ pub enum Question {
     /// Name of a branch that starts at this commit.
     Branch(String),
     StashMessage,
+    /// Name of a tag for this commit.
+    Tag(String),
+    /// Message of the tag with this name, for this commit.
+    TagMessage(String, String),
 }
 
 /// Asks for a line of text.
@@ -128,6 +139,23 @@ pub struct Prompt {
     pub title: String,
     pub text: String,
     pub question: Question,
+}
+
+impl Prompt {
+    fn new(title: impl Into<String>, question: Question) -> Self {
+        Self {
+            title: title.into(),
+            text: String::new(),
+            question,
+        }
+    }
+
+    fn optional(&self) -> bool {
+        matches!(
+            self.question,
+            Question::StashMessage | Question::TagMessage(..)
+        )
+    }
 }
 
 pub struct Item {
@@ -234,9 +262,9 @@ pub struct App {
     follow_head: bool,
     /// Counts changes to the repository, so that older results can be dropped.
     epoch: Arc<AtomicU64>,
-    /// Staging waits until the diff shows the result of the last change.
+    /// The last change is done, but the diff doesn't show it yet.
     busy: bool,
-    /// An operation is running in the background.
+    /// An operation or a change is running in the background.
     running: bool,
     wake: Sender<()>,
     events: Sender<Event>,
@@ -245,46 +273,9 @@ pub struct App {
 
 impl App {
     pub fn new(repo: Repo, events: Sender<Event>) -> Self {
-        let (details, requests) = mpsc::channel::<(u64, String)>();
-        let (worker, results) = (repo.clone(), events.clone());
-        std::thread::spawn(move || {
-            while let Ok(mut request) = requests.recv() {
-                // Moving quickly queues many commits, and only the last one is still wanted.
-                while let Ok(newer) = requests.try_recv() {
-                    request = newer;
-                }
-                let (generation, oid) = request;
-                let detail = worker.detail(&oid).map_err(|e| e.to_string());
-                if results
-                    .send(Event::Detail(generation, oid, detail))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
         let epoch = Arc::<AtomicU64>::default();
-        let (wake, wakes) = mpsc::channel();
-        let (poll_repo, polls, poll_epoch) = (repo.clone(), events.clone(), epoch.clone());
-        std::thread::spawn(move || {
-            let mut wait = POLL;
-            loop {
-                match wakes.recv_timeout(wait) {
-                    Ok(()) => while wakes.try_recv().is_ok() {},
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-                let started = Instant::now();
-                let epoch = poll_epoch.load(Ordering::Relaxed);
-                if let (Ok(refs), Ok(status)) = (poll_repo.refs(), poll_repo.status())
-                    && polls.send(Event::Poll(epoch, refs, status)).is_err()
-                {
-                    break;
-                }
-                // Large repositories are checked less often.
-                wait = POLL.max(started.elapsed() * 10);
-            }
-        });
+        let details = spawn_details(repo.clone(), events.clone());
+        let wake = spawn_poll(repo.clone(), events.clone(), epoch.clone());
         Self {
             repo,
             refs: Refs::default(),
@@ -401,6 +392,7 @@ impl App {
                 }
             }
             Event::Changed(result) => {
+                self.running = false;
                 self.outdate();
                 self.busy = result.is_ok() && self.local_selected();
                 if let Err(e) = result {
@@ -633,115 +625,6 @@ impl App {
         }
     }
 
-    fn key(&mut self, key: KeyEvent) {
-        self.notice = None;
-        if !self.commits.is_empty() {
-            self.error = None;
-        }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            self.quit = true;
-        } else if self.prompt.is_some() {
-            self.prompt_key(key, ctrl);
-        } else if self.picker.is_some() {
-            self.picker_key(key, ctrl);
-        } else if self.search.typing {
-            self.search_key(key, ctrl);
-        } else {
-            self.main_key(key, ctrl);
-        }
-    }
-
-    fn picker_key(&mut self, key: KeyEvent, ctrl: bool) {
-        let Some(picker) = &mut self.picker else {
-            return;
-        };
-        let last = picker.shown.len().saturating_sub(1);
-        match key.code {
-            KeyCode::Esc => self.picker = None,
-            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
-            KeyCode::Down => picker.selected = (picker.selected + 1).min(last),
-            KeyCode::Char('p') if ctrl => picker.selected = picker.selected.saturating_sub(1),
-            KeyCode::Char('n') if ctrl => picker.selected = (picker.selected + 1).min(last),
-            KeyCode::Enter => {
-                let action = picker
-                    .shown
-                    .get(picker.selected)
-                    .map(|&i| picker.items[i].action.clone());
-                self.picker = None;
-                match action {
-                    Some(Action::Run(command)) => self.run(command),
-                    Some(Action::Goto(oid)) => self.goto(oid),
-                    Some(Action::Operate(operation)) => self.operate(operation),
-                    Some(Action::Menu(title, options)) => self.menu(title, options),
-                    Some(Action::Cancel) | None => {}
-                }
-            }
-            KeyCode::Backspace => {
-                picker.query.pop();
-                picker.filter();
-            }
-            KeyCode::Char(c) if !ctrl => {
-                picker.query.push(c);
-                picker.filter();
-            }
-            _ => {}
-        }
-    }
-
-    fn prompt_key(&mut self, key: KeyEvent, ctrl: bool) {
-        let Some(prompt) = &mut self.prompt else {
-            return;
-        };
-        match key.code {
-            KeyCode::Esc => self.prompt = None,
-            KeyCode::Backspace => {
-                prompt.text.pop();
-            }
-            KeyCode::Char('u') if ctrl => prompt.text.clear(),
-            KeyCode::Char(c) if !ctrl => prompt.text.push(c),
-            KeyCode::Enter => {
-                let text = prompt.text.trim().to_owned();
-                let operation = match &prompt.question {
-                    Question::Branch(_) if text.is_empty() => return,
-                    Question::Branch(oid) => Operation::new(
-                        &["switch", "--no-track", "-c", &text, oid],
-                        format!("Created {text}"),
-                    )
-                    .moving_head(),
-                    Question::StashMessage => {
-                        let mut args = vec!["stash", "push", "--include-untracked"];
-                        if !text.is_empty() {
-                            args.extend(["-m", &text]);
-                        }
-                        Operation::new(&args, "Stashed all changes").moving_head()
-                    }
-                };
-                self.prompt = None;
-                self.operate(operation);
-            }
-            _ => {}
-        }
-    }
-
-    fn search_key(&mut self, key: KeyEvent, ctrl: bool) {
-        match key.code {
-            KeyCode::Esc => self.search = Search::default(),
-            KeyCode::Enter => self.search.typing = false,
-            KeyCode::Down => self.step_match(true),
-            KeyCode::Up => self.step_match(false),
-            KeyCode::Backspace => {
-                self.search.query.pop();
-                self.update_search();
-            }
-            KeyCode::Char(c) if !ctrl => {
-                self.search.query.push(c);
-                self.update_search();
-            }
-            _ => {}
-        }
-    }
-
     fn update_search(&mut self) {
         let query = self.search.query.to_lowercase();
         self.search.matches = if query.is_empty() {
@@ -771,74 +654,6 @@ impl App {
         }
     }
 
-    fn main_key(&mut self, key: KeyEvent, ctrl: bool) {
-        let page = match self.focus {
-            Focus::Graph => self.visible_commits(),
-            Focus::Diff => self.areas.diff.height.into(),
-            Focus::Files => self.areas.files.height.into(),
-        };
-        let page = (page as isize).max(2);
-        match key.code {
-            KeyCode::Char('p') if ctrl => self.run(Command::Palette),
-            KeyCode::Char('d') if ctrl => self.step(page / 2),
-            KeyCode::Char('u') if ctrl => self.step(-page / 2),
-            KeyCode::Char('f') if ctrl => self.step(page - 1),
-            KeyCode::Char('b') if ctrl => self.step(1 - page),
-            _ if ctrl => {}
-            KeyCode::PageDown => self.step(page - 1),
-            KeyCode::PageUp => self.step(1 - page),
-            KeyCode::Down | KeyCode::Char('j') => self.step(1),
-            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
-            KeyCode::Home | KeyCode::Char('g') => self.step(isize::MIN / 2),
-            KeyCode::End | KeyCode::Char('G') => self.step(isize::MAX / 2),
-            KeyCode::Char('J') => self.scroll_diff(3),
-            KeyCode::Char('K') => self.scroll_diff(-3),
-            KeyCode::Char(' ') => self.scroll_diff(isize::from(self.areas.diff.height as i16) - 1),
-            KeyCode::Left | KeyCode::Char('h') => {
-                self.diff_column = self.diff_column.saturating_sub(8);
-            }
-            KeyCode::Right | KeyCode::Char('l') => self.diff_column += 8,
-            KeyCode::Tab => self.cycle_focus(true),
-            KeyCode::BackTab => self.cycle_focus(false),
-            KeyCode::Enter => self.run(Command::Zoom),
-            KeyCode::Char('+' | '=') => self.resize(self.areas.graph.height + 1),
-            KeyCode::Char('-') => self.resize(self.areas.graph.height.saturating_sub(1)),
-            KeyCode::Esc => {
-                if self.diff_anchor.take().is_some() {
-                    return;
-                }
-                if self.zoom {
-                    self.run(Command::Zoom);
-                } else if !self.search.query.is_empty() {
-                    self.search = Search::default();
-                } else {
-                    self.focus = Focus::Graph;
-                }
-            }
-            KeyCode::Char('?') => self.run(Command::Palette),
-            KeyCode::Char(c) => {
-                let hint = c.to_string();
-                if let Some((command, ..)) = COMMANDS.iter().find(|(_, _, key)| *key == hint) {
-                    self.run(*command);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn cycle_focus(&mut self, forward: bool) {
-        let mut order = vec![Focus::Graph, Focus::Diff, Focus::Files];
-        if self.zoom {
-            order.remove(0);
-        }
-        if self.areas.files.is_empty() {
-            order.pop();
-        }
-        let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
-        let step = if forward { 1 } else { order.len() - 1 };
-        self.focus = order[(at + step) % order.len()];
-    }
-
     fn run(&mut self, command: Command) {
         match command {
             Command::Search => {
@@ -854,13 +669,7 @@ impl App {
             Command::Refs => {
                 let items = self.refs.all.iter().map(|r| Item {
                     label: r.name.clone(),
-                    hint: match r.kind {
-                        _ if r.current => "current",
-                        RefKind::Local => "branch",
-                        RefKind::Remote => "remote",
-                        RefKind::Tag => "tag",
-                    }
-                    .into(),
+                    hint: if r.current { "current" } else { r.kind.label() }.into(),
                     action: Action::Goto(r.oid.clone()),
                 });
                 self.picker = Some(Picker::new("Go to branch or tag", items.collect()));
@@ -901,77 +710,38 @@ impl App {
                     None => Some(self.diff_cursor),
                 };
             }
-            Command::Commit if self.status.staged == 0 && self.refs.unfinished.is_none() => {
-                self.notice = Some("Nothing is staged, press s on a change first".into());
-            }
-            Command::Commit => {
-                let commit = Operation::new(&["commit"], "Committed");
-                self.operate(commit.in_terminal().moving_head());
-            }
-            Command::Amend if self.refs.head.is_none() => {
-                self.notice = Some("There is no commit to amend".into());
-            }
-            Command::Amend => {
-                let amend = Operation::new(&["commit", "--amend"], "Amended the last commit")
-                    .in_terminal()
-                    .moving_head();
-                match &self.refs.upstream {
-                    Some(upstream) if upstream.ahead == 0 => {
-                        let title = format!("This commit is already in {}", upstream.name);
-                        let options = vec![
-                            ("Cancel".into(), Action::Cancel),
-                            ("Amend it anyway".into(), Action::Operate(amend)),
-                        ];
-                        self.menu(title, options);
-                    }
-                    _ => self.operate(amend),
-                }
-            }
+            Command::Commit => self.commit(),
+            Command::Amend => self.amend(),
             Command::Checkout => self.pick_checkout(),
             Command::NewBranch => {
-                let commit = self.commits.get(self.selected);
-                let oid = match commit.filter(|c| !c.is_local_changes()) {
-                    Some(commit) => commit.oid.clone(),
-                    None => "HEAD".into(),
-                };
-                self.prompt = Some(Prompt {
-                    title: format!("New branch at {}", oid.get(..10).unwrap_or(&oid)),
-                    text: String::new(),
-                    question: Question::Branch(oid),
-                });
+                let (oid, short) = self.selected_revision();
+                self.prompt = Some(Prompt::new(
+                    format!("New branch at {short}"),
+                    Question::Branch(oid),
+                ));
             }
-            Command::DeleteBranch => self.pick_deletion(),
+            Command::Delete => self.pick_deletion(),
+            Command::Tag => {
+                let (oid, short) = self.selected_revision();
+                self.prompt = Some(Prompt::new(
+                    format!("New tag at {short}"),
+                    Question::Tag(oid),
+                ));
+            }
+            Command::PushTag => self.pick_tag_to_push(),
+            Command::Resolve => self.pick_resolution(),
             Command::Merge => self.pick_merge(),
             Command::CherryPick => self.cherry_pick(),
-            Command::Continue | Command::Abort => {
-                let Some(name) = self.refs.unfinished else {
-                    self.notice = Some("No merge or rebase is in progress".into());
-                    return;
-                };
-                if command == Command::Continue {
-                    let next = Operation::new(&[name, "--continue"], format!("Continued {name}"));
-                    self.operate(next.in_terminal().moving_head());
-                    return;
-                }
-                let abort = Operation::new(&[name, "--abort"], format!("Aborted {name}"));
-                let options = vec![
-                    ("Cancel".into(), Action::Cancel),
-                    (
-                        format!("Abort {name} and lose its changes"),
-                        Action::Operate(abort.moving_head()),
-                    ),
-                ];
-                self.menu(format!("Abort {name}?"), options);
-            }
+            Command::Continue => self.continue_unfinished(),
+            Command::Abort => self.abort_unfinished(),
             Command::Stash if self.status == Status::default() => {
                 self.notice = Some("There are no changes to stash".into());
             }
             Command::Stash => {
-                self.prompt = Some(Prompt {
-                    title: "Stash message (optional)".into(),
-                    text: String::new(),
-                    question: Question::StashMessage,
-                });
+                self.prompt = Some(Prompt::new(
+                    "Stash message (optional)",
+                    Question::StashMessage,
+                ));
             }
             Command::Stashes => self.pick_stash(),
             Command::Fetch => {
@@ -984,10 +754,10 @@ impl App {
                 self.select(self.selected);
             }
             Command::Copy => {
-                let commit = self.commits.get(self.selected);
-                if let Some(commit) = commit.filter(|c| !c.is_local_changes()) {
+                if let Some(commit) = self.selected_commit() {
+                    let notice = format!("Copied {}", commit.short());
                     self.clipboard = Some(commit.oid.clone());
-                    self.notice = Some(format!("Copied {}", &commit.oid[..10]));
+                    self.notice = Some(notice);
                 }
             }
             Command::Reload => {
@@ -1004,6 +774,30 @@ impl App {
             }
             Command::Quit => self.quit = true,
         }
+    }
+
+    /// The selected commit, unless local changes are selected.
+    fn selected_commit(&self) -> Option<&Commit> {
+        let commit = self.commits.get(self.selected)?;
+        (!commit.is_local_changes()).then_some(commit)
+    }
+
+    /// The selected commit and its short name, or HEAD while local changes are selected.
+    fn selected_revision(&self) -> (String, String) {
+        match self.selected_commit() {
+            Some(commit) => (commit.oid.clone(), commit.short().to_owned()),
+            None => ("HEAD".into(), "HEAD".into()),
+        }
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        self.loaded_detail()
+            .is_some_and(|d| d.files.iter().any(|f| f.status == 'U'))
+    }
+
+    /// A menu that does nothing unless another option is chosen.
+    fn confirm(&mut self, title: String, options: Vec<(String, Action)>) {
+        self.menu(title, with_cancel(options));
     }
 
     fn menu(&mut self, title: String, options: Vec<(String, Action)>) {
@@ -1089,61 +883,56 @@ impl App {
             self.diff_anchor = None;
         }
     }
+}
 
-    fn mouse(&mut self, mouse: MouseEvent) {
-        if self.picker.is_some() || self.prompt.is_some() {
-            if let MouseEventKind::Down(_) = mouse.kind {
-                self.picker = None;
-                self.prompt = None;
+/// Puts Cancel first, so that enter alone never does anything dangerous.
+fn with_cancel(mut options: Vec<(String, Action)>) -> Vec<(String, Action)> {
+    options.insert(0, ("Cancel".into(), Action::Cancel));
+    options
+}
+
+/// Loads the diffs it is asked for, one at a time.
+fn spawn_details(repo: Repo, events: Sender<Event>) -> Sender<(u64, String)> {
+    let (sender, requests) = mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(mut request) = requests.recv() {
+            // Moving quickly queues many commits, and only the last one is still wanted.
+            while let Ok(newer) = requests.try_recv() {
+                request = newer;
             }
-            return;
+            let (epoch, oid): (u64, String) = request;
+            let detail = repo.detail(&oid).map_err(|e| e.to_string());
+            if events.send(Event::Detail(epoch, oid, detail)).is_err() {
+                break;
+            }
         }
-        let at = Position::new(mouse.column, mouse.row);
-        let (graph, diff, files) = (self.areas.graph, self.areas.diff, self.areas.files);
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) if self.areas.divider.contains(at) => {
-                self.dragging = true;
+    });
+    sender
+}
+
+/// Checks the repository for changes now and then, or at once when woken.
+fn spawn_poll(repo: Repo, events: Sender<Event>, epoch: Arc<AtomicU64>) -> Sender<()> {
+    let (sender, wakes) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut wait = POLL;
+        loop {
+            match wakes.recv_timeout(wait) {
+                Ok(()) => while wakes.try_recv().is_ok() {},
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
-                self.resize(at.y.saturating_sub(self.areas.main.y));
+            let started = Instant::now();
+            let epoch = epoch.load(Ordering::Relaxed);
+            if let (Ok(refs), Ok(status)) = (repo.refs(), repo.status())
+                && events.send(Event::Poll(epoch, refs, status)).is_err()
+            {
+                break;
             }
-            MouseEventKind::Up(MouseButton::Left) => self.dragging = false,
-            MouseEventKind::Down(MouseButton::Left) if graph.contains(at) => {
-                self.focus = Focus::Graph;
-                let row = self.offset + usize::from(at.y - graph.y) / self.row_height();
-                if row < self.commits.len() {
-                    self.select(row);
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) if diff.contains(at) => {
-                self.focus = Focus::Diff;
-                let line = self.diff_scroll + usize::from(at.y - diff.y);
-                self.diff_cursor = line.min(self.last_line());
-                self.diff_anchor = None;
-            }
-            MouseEventKind::Down(MouseButton::Left) if files.contains(at) => {
-                self.focus = Focus::Files;
-                let row = self.areas.files_offset + usize::from(at.y - files.y);
-                if self.loaded_detail().is_some_and(|d| row < d.files.len()) {
-                    self.show_file(row);
-                }
-            }
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let delta = if mouse.kind == MouseEventKind::ScrollDown {
-                    3
-                } else {
-                    -3
-                };
-                if graph.contains(at) {
-                    let last = self.commits.len().saturating_sub(self.visible_commits());
-                    self.offset = self.offset.saturating_add_signed(delta).min(last);
-                } else {
-                    self.scroll_diff(delta);
-                }
-            }
-            _ => {}
+            // Large repositories are checked less often.
+            wait = POLL.max(started.elapsed() * 10);
         }
-    }
+    });
+    sender
 }
 
 fn matches(commit: &Commit, query: &str) -> bool {

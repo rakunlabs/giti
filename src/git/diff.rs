@@ -5,6 +5,7 @@ use std::ops::Range;
 use anyhow::{Context, Result, bail};
 
 use super::clean;
+use super::conflict::marker as conflict_marker;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LineKind {
@@ -12,6 +13,8 @@ pub enum LineKind {
     Message,
     File,
     Hunk,
+    /// A line such as `<<<<<<< HEAD` in a file with conflicts.
+    Conflict,
     Context,
     Add,
     Delete,
@@ -127,96 +130,141 @@ impl Detail {
         }
 
         let raw: Vec<&[u8]> = self.patch.split(|b| *b == b'\n').collect();
-        let mut out = Vec::new();
-        // How far earlier hunks have moved the lines of the side that changes.
-        let mut shift = 0i64;
         let hunks: Vec<usize> = lines
             .clone()
             .filter(|i| self.lines[*i].kind == LineKind::Hunk)
             .collect();
+        let first = hunks.first().context("patch has no hunks")?;
+        let mut out = patch_header(&raw, self.lines[*first].raw)?;
+        // How far earlier hunks have moved the lines of the side that changes.
+        let mut shift = 0;
         for (n, &start) in hunks.iter().enumerate() {
             let end = hunks.get(n + 1).copied().unwrap_or(lines.end);
-            let mut body = Vec::new();
-            let (mut old, mut new) = (0i64, 0i64);
-            let mut any = false;
-            let (mut old_ended, mut new_ended) = (false, false);
-            let mut previous = None;
-            for (i, line) in self.lines.iter().enumerate().take(end).skip(start + 1) {
-                let selected = selection.contains(&i);
-                let marker = match line.kind {
-                    LineKind::Context => Some(b' '),
-                    LineKind::Add if selected => Some(b'+'),
-                    LineKind::Delete if selected => Some(b'-'),
-                    LineKind::Add => reverse.then_some(b' '),
-                    LineKind::Delete => (!reverse).then_some(b' '),
-                    LineKind::Note => {
-                        if let Some(marker) = previous {
-                            body.extend(b"\\ No newline at end of file\n");
-                            old_ended |= marker != b'+';
-                            new_ended |= marker != b'-';
-                        }
-                        continue;
-                    }
-                    _ => continue,
-                };
-                previous = marker;
-                let Some(marker) = marker else {
-                    continue;
-                };
-                if (marker != b'+' && old_ended) || (marker != b'-' && new_ended) {
-                    bail!("Select both versions of the last line, it has no newline");
-                }
-                old += i64::from(marker != b'+');
-                new += i64::from(marker != b'-');
-                any |= marker != b' ';
-                body.push(marker);
-                body.extend(&raw[line.raw][1..]);
-                body.push(b'\n');
-            }
-            if !any {
+            let Some(hunk) = self.pick_lines(&raw, start + 1..end, &selection, reverse)? else {
                 continue;
-            }
-            if out.is_empty() {
-                let at = self.lines[hunks[0]].raw;
-                let name = [raw[at - 1], raw[at - 2]]
-                    .into_iter()
-                    .map(|line| &line[4..])
-                    .find(|name| *name != b"/dev/null")
-                    .context("patch has no file name")?;
-                let mut name = name.strip_suffix(b"\t").unwrap_or(name).to_vec();
-                let side = usize::from(name[0] == b'"');
-                let (mut from, tab) = (name.clone(), if side == 0 { "\t" } else { "" });
-                from[side] = b'a';
-                name[side] = b'b';
-                for part in [b"diff --git ", &from[..], b" ", &name, b"\n--- ", &from] {
-                    out.extend(part);
-                }
-                for part in [tab.as_bytes(), b"\n+++ ", &name, tab.as_bytes(), b"\n"] {
-                    out.extend(part);
-                }
-            }
-            let (old_start, new_start) =
-                hunk_start(&self.lines[start].text).context("unexpected hunk header")?;
-            let (fixed_start, fixed, moved) = if reverse {
-                (i64::from(new_start), new, old)
-            } else {
-                (i64::from(old_start), old, new)
             };
-            // An empty side names the line before it instead of its first line.
-            let above = fixed_start - i64::from(fixed > 0);
-            let fixed_start = above + i64::from(fixed > 0);
-            let moved_start = above + shift + i64::from(moved > 0);
-            let (old_start, new_start) = if reverse {
-                (moved_start, fixed_start)
+            let starts = hunk_start(&self.lines[start].text).context("unexpected hunk header")?;
+            out.extend(hunk.header(starts, shift, reverse).bytes());
+            out.extend(&hunk.body);
+            shift += if reverse {
+                hunk.old - hunk.new
             } else {
-                (fixed_start, moved_start)
+                hunk.new - hunk.old
             };
-            shift += moved - fixed;
-            out.extend(format!("@@ -{old_start},{old} +{new_start},{new} @@\n").bytes());
-            out.extend(body);
         }
         Ok(Change::Patch(out))
     }
+
+    /// Reduces a hunk to the selected changes, or `None` if it has none of them.
+    /// Changes that aren't selected become context, or disappear.
+    fn pick_lines(
+        &self,
+        raw: &[&[u8]],
+        lines: Range<usize>,
+        selection: &Range<usize>,
+        reverse: bool,
+    ) -> Result<Option<PickedHunk>> {
+        let mut hunk = PickedHunk::default();
+        let mut changed = false;
+        // Whether a side has had its last line, one without a newline.
+        let (mut old_ended, mut new_ended) = (false, false);
+        let mut previous = None;
+        for i in lines {
+            let line = &self.lines[i];
+            let selected = selection.contains(&i);
+            let marker = match line.kind {
+                LineKind::Context => Some(b' '),
+                LineKind::Add if selected => Some(b'+'),
+                LineKind::Delete if selected => Some(b'-'),
+                LineKind::Add => reverse.then_some(b' '),
+                LineKind::Delete => (!reverse).then_some(b' '),
+                LineKind::Note => {
+                    if let Some(marker) = previous {
+                        hunk.body.extend(b"\\ No newline at end of file\n");
+                        old_ended |= marker != b'+';
+                        new_ended |= marker != b'-';
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            previous = marker;
+            let Some(marker) = marker else {
+                continue;
+            };
+            if (marker != b'+' && old_ended) || (marker != b'-' && new_ended) {
+                bail!("Select both versions of the last line, it has no newline");
+            }
+            hunk.old += i64::from(marker != b'+');
+            hunk.new += i64::from(marker != b'-');
+            changed |= marker != b' ';
+            hunk.body.push(marker);
+            hunk.body.extend(&raw[line.raw][1..]);
+            hunk.body.push(b'\n');
+        }
+        Ok(changed.then_some(hunk))
+    }
+}
+
+/// Part of a hunk, with the number of lines on each side.
+#[derive(Default)]
+struct PickedHunk {
+    body: Vec<u8>,
+    old: i64,
+    new: i64,
+}
+
+impl PickedHunk {
+    /// `starts` are the line numbers from the original header. The side that git compares
+    /// with keeps its number, and the other one moves by `shift`.
+    fn header(&self, starts: (u32, u32), shift: i64, reverse: bool) -> String {
+        let (start, fixed, moved) = if reverse {
+            (starts.1, self.new, self.old)
+        } else {
+            (starts.0, self.old, self.new)
+        };
+        let start = i64::from(start);
+        // An empty side names the line before it instead of its first line.
+        let above = start - i64::from(fixed > 0);
+        let moved_start = above + shift + i64::from(moved > 0);
+        let (old_start, new_start) = if reverse {
+            (moved_start, start)
+        } else {
+            (start, moved_start)
+        };
+        let (old, new) = (self.old, self.new);
+        format!("@@ -{old_start},{old} +{new_start},{new} @@\n")
+    }
+}
+
+/// Writes a file header for a patch that only changes lines. `hunk` is the raw line of the
+/// first hunk, which follows the `---` and `+++` lines.
+fn patch_header(raw: &[&[u8]], hunk: usize) -> Result<Vec<u8>> {
+    let name = [raw[hunk - 1], raw[hunk - 2]]
+        .into_iter()
+        .map(|line| &line[4..])
+        .find(|name| *name != b"/dev/null")
+        .context("patch has no file name")?;
+    let name = name.strip_suffix(b"\t").unwrap_or(name);
+    // The prefix comes after the opening quote, if there is one.
+    let quoted = name.starts_with(b"\"");
+    let tab: &[u8] = if quoted { b"" } else { b"\t" };
+    let (mut from, mut to) = (name.to_vec(), name.to_vec());
+    from[usize::from(quoted)] = b'a';
+    to[usize::from(quoted)] = b'b';
+    let parts: [&[u8]; 10] = [
+        b"diff --git ",
+        &from,
+        b" ",
+        &to,
+        b"\n--- ",
+        &from,
+        tab,
+        b"\n+++ ",
+        &to,
+        tab,
+    ];
+    Ok([&parts.concat()[..], b"\n"].concat())
 }
 
 pub fn note_cut(detail: &mut Detail, cut: bool) {
@@ -329,9 +377,11 @@ pub fn parse_patch(patch: &str, detail: &mut Detail) {
         };
         if raw.starts_with("@@") {
             in_hunk = true;
-            if !combined {
-                (old, new) = hunk_start(raw).unwrap_or((0, 0));
-            }
+            (old, new) = if combined {
+                (0, combined_start(raw).unwrap_or(0))
+            } else {
+                hunk_start(raw).unwrap_or((0, 0))
+            };
             let mut line = DetailLine::new(LineKind::Hunk, clean(raw));
             line.raw = index;
             detail.lines.push(line);
@@ -377,7 +427,9 @@ pub fn parse_patch(patch: &str, detail: &mut Detail) {
         }
         let markers = if combined { 2 } else { 1 };
         let (marker, text) = raw.split_at_checked(markers).unwrap_or((raw, ""));
-        let kind = if marker.contains('+') {
+        let kind = if combined && conflict_marker(text.as_bytes()).is_some() {
+            LineKind::Conflict
+        } else if marker.contains('+') {
             LineKind::Add
         } else if marker.contains('-') {
             LineKind::Delete
@@ -388,15 +440,13 @@ pub fn parse_patch(patch: &str, detail: &mut Detail) {
         line.raw = index;
         file.added += usize::from(kind == LineKind::Add);
         file.deleted += usize::from(kind == LineKind::Delete);
-        if !combined {
-            if kind != LineKind::Add {
-                line.old = Some(old);
-                old += 1;
-            }
-            if kind != LineKind::Delete {
-                line.new = Some(new);
-                new += 1;
-            }
+        if !combined && kind != LineKind::Add {
+            line.old = Some(old);
+            old += 1;
+        }
+        if !marker.contains('-') {
+            line.new = Some(new);
+            new += 1;
         }
         detail.lines.push(line);
     }
@@ -439,6 +489,12 @@ fn unquote(path: &str) -> String {
         });
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The first line of a combined hunk such as `@@@ -1,6 -1,6 +1,10 @@@`.
+fn combined_start(header: &str) -> Option<u32> {
+    let range = header.split(' ').find_map(|part| part.strip_prefix('+'))?;
+    range.split(',').next()?.parse().ok()
 }
 
 fn hunk_start(header: &str) -> Option<(u32, u32)> {

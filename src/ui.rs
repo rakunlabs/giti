@@ -1,5 +1,7 @@
 //! Drawing. The layout follows gitk: history on top, the diff and its files below.
 
+mod dialog;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::Frame;
@@ -7,11 +9,11 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Widget};
+use ratatui::widgets::Widget;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Areas, Focus, Picker, Prompt};
-use crate::git::{DetailLine, LineKind, Ref, RefKind};
+use crate::app::{App, Areas, Focus};
+use crate::git::{Commit, DetailLine, INDEX, LineKind, Ref, RefKind};
 use crate::graph::Row;
 
 const BACKGROUND: Color = Color::from_u32(0x0a0a0a);
@@ -86,8 +88,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_files(buf, app, files);
     let cursor = draw_footer(buf, app, footer);
     let cursor = match (&app.prompt, &app.picker) {
-        (Some(prompt), _) => Some(draw_prompt(buf, prompt, area)),
-        (None, Some(picker)) => Some(draw_picker(buf, picker, area)),
+        (Some(prompt), _) => Some(dialog::draw_prompt(buf, prompt, area)),
+        (None, Some(picker)) => Some(dialog::draw_picker(buf, picker, area)),
         (None, None) => cursor,
     };
     if let Some(cursor) = cursor {
@@ -130,119 +132,145 @@ fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
         return;
     }
 
-    let author_width = if area.width >= 80 { 18 } else { 0 };
-    let date_width = if area.width >= 60 { 10 } else { 0 };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let end = (app.offset + app.visible_commits()).min(app.commits.len());
-    let query = app.search.query.as_str();
-
     let lines = (area.y..area.bottom()).step_by(app.row_height());
     for (y, i) in lines.zip(app.offset..end) {
-        let (commit, row) = (&app.commits[i], &app.rows[i]);
-        let selected = i == app.selected;
-        let line = Rect::new(area.x, y, area.width, 1);
-        if selected {
-            buf.set_style(line, Style::new().bg(SELECTED));
-            let bar = if app.focus == Focus::Graph {
-                PRIMARY
-            } else {
-                BORDER
-            };
-            buf.set_string(area.x, y, "┃", bar);
-        }
-
-        let limit = area.width / 3;
         if !app.compact && y + 1 < area.bottom() {
-            for (cell, color) in row.continuing() {
-                if cell < usize::from(limit) {
-                    let x = area.x + 2 + cell as u16;
-                    buf.set_string(x, y + 1, "│", LANES[usize::from(color)]);
-                }
-            }
+            draw_connections(buf, &app.rows[i], area, y + 1);
         }
-        let mut spans = graph_spans(row, commit, app.refs.head.as_deref(), limit);
-        spans.push(Span::raw("  "));
-        let refs = app.refs.by_oid.get(&commit.oid);
-        let mut refs: Vec<&Ref> = refs.into_iter().flatten().collect();
-        refs.sort_by_key(|r| (!r.current, r.kind == RefKind::Remote));
-        // The first tag comes right after the first branch, so it's rarely hidden.
-        if let Some(tag) = refs
-            .iter()
-            .position(|r| r.kind == RefKind::Tag)
-            .filter(|i| *i > 1)
-        {
-            refs[1..=tag].rotate_right(1);
-        }
-        // Labels may take half the row, so the subject stays readable.
-        let mut room = usize::from(area.width.saturating_sub(author_width + date_width)) / 2;
-        for (n, r) in refs.iter().enumerate() {
-            let label = ref_span(r, LANES[usize::from(row.color)]);
-            if n > 0 && label.width() + 1 > room {
-                let more = format!(" +{} ", refs.len() - n);
-                spans.push(Span::styled(more, Style::new().fg(TEXT).bg(BORDER)));
-                spans.push(Span::raw(" "));
-                break;
-            }
-            room = room.saturating_sub(label.width() + 1);
-            spans.push(label);
-            spans.push(Span::raw(" "));
-        }
-        if app.refs.branch.is_none() && app.refs.head.as_ref() == Some(&commit.oid) {
-            let style = Style::new().fg(BACKGROUND).bg(TEXT);
-            spans.push(Span::styled(" HEAD ", style));
-            spans.push(Span::raw(" "));
-        }
+        draw_commit(
+            buf,
+            app,
+            i,
+            Rect {
+                y,
+                height: 1,
+                ..area
+            },
+            now,
+        );
+    }
+}
 
-        let found = !query.is_empty() && app.search.matches.binary_search(&i).is_ok();
-        let style = if commit.is_local_changes() {
-            Style::new().fg(YELLOW)
-        } else if !query.is_empty() && !found {
-            Style::new().fg(MUTED)
-        } else {
-            Style::new().fg(TEXT)
-        };
-        let style = if selected {
-            style.add_modifier(Modifier::BOLD)
-        } else {
-            style
-        };
-        spans.push(Span::styled(commit.subject.as_str(), style));
-        if commit.is_local_changes() {
-            let count = if commit.oid == crate::git::INDEX {
-                app.status.staged
-            } else {
-                app.status.unstaged + app.status.untracked
-            };
-            spans.push(Span::styled(format!("  {count}"), MUTED));
-        }
+/// Room for the lanes, so that a wide graph doesn't push out the subjects.
+fn graph_limit(width: u16) -> usize {
+    usize::from(width / 3).max(3)
+}
 
-        let side = author_width + date_width;
-        let left = Rect::new(area.x + 2, y, area.width.saturating_sub(side + 4), 1);
-        Line::from(spans).render(left, buf);
-        if commit.is_local_changes() {
-            continue;
-        }
-        let right = area.right().saturating_sub(side + 1);
-        if author_width > 0 {
-            let name = fit(&commit.author, usize::from(author_width) - 2);
-            buf.set_string(right, y, name, MUTED);
-        }
-        if date_width > 0 {
-            let age = format!("{:>9}", age(now - commit.time));
-            buf.set_string(right + author_width, y, age, MUTED);
+/// Draws the lines between a commit and the next one.
+fn draw_connections(buf: &mut Buffer, row: &Row, area: Rect, y: u16) {
+    for (cell, color) in row.continuing() {
+        if cell < graph_limit(area.width) {
+            let x = area.x + 2 + cell as u16;
+            buf.set_string(x, y, "│", LANES[usize::from(color)]);
         }
     }
 }
 
-fn graph_spans<'a>(
-    row: &Row,
-    commit: &crate::git::Commit,
-    head: Option<&str>,
-    limit: u16,
-) -> Vec<Span<'a>> {
-    let limit = usize::from(limit).max(3);
+fn draw_commit(buf: &mut Buffer, app: &App, i: usize, line: Rect, now: i64) {
+    let (commit, row) = (&app.commits[i], &app.rows[i]);
+    let selected = i == app.selected;
+    if selected {
+        buf.set_style(line, Style::new().bg(SELECTED));
+        let focused = app.focus == Focus::Graph;
+        buf.set_string(line.x, line.y, "┃", if focused { PRIMARY } else { BORDER });
+    }
+
+    let author_width = match line.width {
+        120.. => 30,
+        80.. => 18,
+        _ => 0,
+    };
+    let date_width = if line.width >= 60 { 10 } else { 0 };
+    let side = author_width + date_width;
+
+    let limit = graph_limit(line.width);
+    let mut spans = graph_spans(row, commit, app.refs.head.as_deref(), limit);
+    spans.push(Span::raw("  "));
+    // Labels may take half the row, so the subject stays readable.
+    let room = usize::from(line.width.saturating_sub(side)) / 2;
+    spans.extend(label_spans(
+        app,
+        commit,
+        LANES[usize::from(row.color)],
+        room,
+    ));
+
+    let searching = !app.search.query.is_empty();
+    let color = if commit.is_local_changes() {
+        YELLOW
+    } else if searching && app.search.matches.binary_search(&i).is_err() {
+        MUTED
+    } else {
+        TEXT
+    };
+    let mut style = Style::new().fg(color);
+    if selected {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    spans.push(Span::styled(commit.subject.as_str(), style));
+    if commit.is_local_changes() {
+        let count = if commit.oid == INDEX {
+            app.status.staged
+        } else {
+            app.status.unstaged + app.status.untracked
+        };
+        spans.push(Span::styled(format!("  {count}"), MUTED));
+    }
+    let left = Rect::new(line.x + 2, line.y, line.width.saturating_sub(side + 4), 1);
+    Line::from(spans).render(left, buf);
+
+    if commit.is_local_changes() {
+        return;
+    }
+    let right = line.right().saturating_sub(side + 1);
+    if author_width > 0 {
+        let name = fit(&commit.author, usize::from(author_width) - 2);
+        buf.set_string(right, line.y, name, MUTED);
+    }
+    if date_width > 0 {
+        let age = format!("{:>9}", age(now - commit.time));
+        buf.set_string(right + author_width, line.y, age, MUTED);
+    }
+}
+
+/// The branches and tags on a commit, and how many more there are if `room` runs out.
+fn label_spans(app: &App, commit: &Commit, lane: Color, room: usize) -> Vec<Span<'static>> {
+    let refs = app.refs.by_oid.get(&commit.oid);
+    let mut refs: Vec<&Ref> = refs.into_iter().flatten().collect();
+    refs.sort_by_key(|r| (!r.current, r.kind == RefKind::Remote));
+    // The first tag comes right after the first branch, so it's rarely hidden.
+    let tag = refs.iter().position(|r| r.kind == RefKind::Tag);
+    if let Some(tag) = tag.filter(|i| *i > 1) {
+        refs[1..=tag].rotate_right(1);
+    }
+
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (n, r) in refs.iter().enumerate() {
+        let label = ref_span(r, lane);
+        used += label.width() + 1;
+        if n > 0 && used > room {
+            let more = format!(" +{} ", refs.len() - n);
+            spans.push(Span::styled(more, Style::new().fg(TEXT).bg(BORDER)));
+            spans.push(Span::raw(" "));
+            break;
+        }
+        spans.push(label);
+        spans.push(Span::raw(" "));
+    }
+    if app.refs.branch.is_none() && app.refs.head.as_ref() == Some(&commit.oid) {
+        let style = Style::new().fg(BACKGROUND).bg(TEXT);
+        spans.push(Span::styled(" HEAD ", style));
+        spans.push(Span::raw(" "));
+    }
+    spans
+}
+
+fn graph_spans<'a>(row: &Row, commit: &Commit, head: Option<&str>, limit: usize) -> Vec<Span<'a>> {
     let mut spans: Vec<Span> = Vec::with_capacity(row.cells.len().min(limit) + 1);
     for (i, cell) in row.cells.iter().enumerate().take(limit) {
         let (glyph, color) = if i == row.node {
@@ -314,6 +342,7 @@ fn draw_detail_line(buf: &mut Buffer, row: Rect, line: &DetailLine, digits: usiz
         LineKind::Delete => (RED, Some(DELETED)),
         LineKind::File => (TEXT, Some(SELECTED)),
         LineKind::Hunk => (CYAN, None),
+        LineKind::Conflict => (YELLOW, Some(PICKED)),
         LineKind::Meta | LineKind::Note => (MUTED, None),
         LineKind::Context | LineKind::Message | LineKind::Blank => (TEXT, None),
     };
@@ -324,7 +353,7 @@ fn draw_detail_line(buf: &mut Buffer, row: Rect, line: &DetailLine, digits: usiz
     let sign = match line.kind {
         LineKind::Add => "+",
         LineKind::Delete => "-",
-        LineKind::Context => " ",
+        LineKind::Context | LineKind::Conflict => " ",
         LineKind::File => {
             let style = Style::new().fg(color).add_modifier(Modifier::BOLD);
             buf.set_stringn(row.x + 1, row.y, &line.text, width.saturating_sub(1), style);
@@ -474,24 +503,27 @@ fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) -> Option<(u16, u16)> {
     let line = Line::from(spans);
     let end = area.x + (line.width() as u16).min(area.width);
     line.render(area, buf);
-    let hint = if !app.local_selected() {
-        "o checkout  m merge  u pull  P push  / search  ctrl+p commands ".to_owned()
-    } else {
-        let verb = if app.commits[app.selected].oid == crate::git::INDEX {
-            "unstage"
-        } else {
-            "stage"
-        };
-        let what = match app.focus {
-            Focus::Graph => "all",
-            Focus::Files => "file",
-            Focus::Diff if app.diff_anchor.is_some() => "lines",
-            Focus::Diff => "hunk",
-        };
-        format!("tab focus  s {verb} {what}  v select lines  C commit  ctrl+p commands ")
-    };
-    draw_right(buf, area, end + 1, &hint);
+    draw_right(buf, area, end + 1, &key_hints(app));
     None
+}
+
+/// The keys that matter most for what is selected.
+fn key_hints(app: &App) -> String {
+    if !app.local_selected() {
+        return "o checkout  m merge  u pull  P push  / search  ctrl+p commands ".into();
+    }
+    if app.has_conflicts() {
+        return "x resolve conflict  s stage file  ctrl+p continue or abort ".into();
+    }
+    let staged = app.commits[app.selected].oid == INDEX;
+    let verb = if staged { "unstage" } else { "stage" };
+    let what = match app.focus {
+        Focus::Graph => "all",
+        Focus::Files => "file",
+        Focus::Diff if app.diff_anchor.is_some() => "lines",
+        Focus::Diff => "hunk",
+    };
+    format!("tab focus  s {verb} {what}  v select lines  C commit  ctrl+p commands ")
 }
 
 fn draw_right(buf: &mut Buffer, area: Rect, from: u16, text: &str) {
@@ -499,83 +531,6 @@ fn draw_right(buf: &mut Buffer, area: Rect, from: u16, text: &str) {
     if from + width <= area.right() {
         buf.set_string(area.right() - width, area.y, text, MUTED);
     }
-}
-
-fn draw_prompt(buf: &mut Buffer, prompt: &Prompt, area: Rect) -> (u16, u16) {
-    let inner = draw_dialog(buf, area, 5, &prompt.title);
-    let y = inner.y + 2;
-    let text = fit_end(&prompt.text, usize::from(inner.width).saturating_sub(1));
-    let (x, _) = buf.set_stringn(inner.x, y, text, inner.width.into(), PRIMARY);
-    (x, y)
-}
-
-/// Draws an empty dialog with a title and returns the space inside its padding.
-fn draw_dialog(buf: &mut Buffer, area: Rect, height: u16, title: &str) -> Rect {
-    let width = area.width.saturating_sub(4).min(64);
-    let height = area.height.saturating_sub(2).min(height);
-    let dialog = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 4,
-        width,
-        height,
-    );
-    buf.set_style(area, Style::new().add_modifier(Modifier::DIM));
-    Clear.render(dialog, buf);
-    buf.set_style(dialog, Style::new().bg(PANEL).fg(TEXT));
-    let inner = Rect::new(
-        dialog.x + 2,
-        dialog.y + 1,
-        width.saturating_sub(4),
-        height.saturating_sub(2),
-    );
-    let bold = Style::new().fg(TEXT).add_modifier(Modifier::BOLD);
-    let title = fit(title, usize::from(inner.width).saturating_sub(5));
-    let (end, _) = buf.set_stringn(inner.x, inner.y, title, inner.width.into(), bold);
-    draw_right(buf, inner, end, "esc");
-    inner
-}
-
-fn draw_picker(buf: &mut Buffer, picker: &Picker, area: Rect) -> (u16, u16) {
-    let height = (picker.items.len() + 6).min(20) as u16;
-    let inner = draw_dialog(buf, area, height, &picker.title);
-    let [_, input, list] = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Length(2),
-        Constraint::Fill(1),
-    ])
-    .areas(inner);
-
-    let mut cursor = input.x;
-    if picker.query.is_empty() {
-        buf.set_stringn(input.x, input.y, "Search", input.width.into(), MUTED);
-    } else {
-        let query = fit_end(&picker.query, usize::from(input.width).saturating_sub(1));
-        (cursor, _) = buf.set_stringn(input.x, input.y, query, input.width.into(), PRIMARY);
-    }
-
-    if picker.shown.is_empty() && !list.is_empty() {
-        buf.set_stringn(list.x, list.y, "No results", list.width.into(), MUTED);
-    }
-    let offset = (picker.selected + 1).saturating_sub(list.height.into());
-    let shown = picker.shown.iter().enumerate().skip(offset);
-    for (y, (n, &i)) in (list.y..list.bottom()).zip(shown) {
-        let item = &picker.items[i];
-        let selected = n == picker.selected;
-        let (label, hint) = if selected {
-            let row = Rect::new(list.x - 1, y, list.width + 2, 1);
-            buf.set_style(row, Style::new().bg(PRIMARY));
-            (BACKGROUND, BACKGROUND)
-        } else {
-            (TEXT, MUTED)
-        };
-        let hint_width = item.hint.width() as u16;
-        let room = usize::from(list.width.saturating_sub(hint_width + 1));
-        buf.set_string(list.x, y, fit(&item.label, room), label);
-        if list.width > hint_width {
-            buf.set_string(list.right() - hint_width, y, &item.hint, hint);
-        }
-    }
-    (cursor, input.y)
 }
 
 fn padded(area: Rect) -> Rect {
@@ -803,6 +758,17 @@ mod tests {
         press(&mut app, "-");
         screen(&mut app, 100, 40);
         assert_eq!(app.areas.divider.y, 24);
+    }
+
+    #[test]
+    fn altgr_types_characters() {
+        use crossterm::event::KeyModifiers;
+        let (mut app, _dir) = app();
+        press(&mut app, "/");
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let key = KeyEvent::new(KeyCode::Char(']'), altgr);
+        app.handle(Event::Input(Input::Key(key)));
+        assert_eq!(app.search.query, "]");
     }
 
     #[test]

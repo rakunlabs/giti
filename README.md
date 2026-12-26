@@ -26,7 +26,9 @@ curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | su
 curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GITI_VERSION=0.1.0 sh
 ```
 
-You can also download an archive from the [releases page](https://github.com/rakunlabs/giti/releases), or build it with Rust 1.88 or newer:
+On Windows, download `giti-x86_64-pc-windows-gnu.zip` from the [latest release](https://github.com/rakunlabs/giti/releases/latest) and put `giti.exe` in a folder in your `PATH`.
+
+You can also download any archive from the [releases page](https://github.com/rakunlabs/giti/releases), or build it with Rust 1.88 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/rakunlabs/giti
@@ -83,14 +85,23 @@ Select `Uncommitted changes` or `Staged changes` at the top of the graph. `s` st
 | Key | Does |
 |---|---|
 | `o` | Check out a branch or tag |
-| `B` `D` | Create or delete a branch |
+| `B` `T` | Create a branch or a tag at the selected commit |
+| `D` | Delete a branch or tag, here or on the remote |
 | `m` | Merge into the current branch |
 | `S` `U` | Stash all changes, show stashes |
 | `f` `u` `P` | Fetch, pull, push |
 
-Cherry-pick, and continuing or aborting a merge or rebase, are in the command list.
+Pushing a tag, cherry-pick, and continuing or aborting a merge or rebase, are in the command list.
 
-giti asks before it deletes a branch, drops a stash, aborts a merge or force pushes. A force push only replaces the remote commits it showed you. If someone pushed in the meantime, it fails.
+giti asks before it deletes a branch or tag, drops a stash, aborts a merge or force pushes. A force push only replaces the remote commits it showed you. If someone pushed in the meantime, it fails.
+
+### Conflicts
+
+When a merge, rebase or stash stops on conflicts, select `Uncommitted changes` and press `x`. giti goes through the conflicts one by one, or takes the one under the cursor. You can keep either side or both, or take one side's whole file. A file is staged once its last conflict is resolved.
+
+If you prefer your editor, fix the file there and stage it with `s`. Then press `C` to finish a merge, or continue a rebase from the command list. To start a resolved file over, press `x` on it in `Staged changes`.
+
+![Choices for a merge conflict](docs/conflict.png)
 
 ### Symbols
 
@@ -100,12 +111,6 @@ giti asks before it deletes a branch, drops a stash, aborts a merge or force pus
 | `▣` | HEAD |
 | `▦` | Merge |
 | `□` | Changes you haven't committed |
-
-## Not there yet
-
-- Resolving conflicts. Edit the files in your editor, stage them with `s`, then continue from the command list.
-- Creating tags, and deleting tags or remote branches.
-- Windows binaries.
 
 ## Develop
 

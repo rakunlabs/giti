@@ -4,11 +4,14 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, bail};
 
+mod conflict;
 mod diff;
 
+pub use conflict::{Resolution, Side};
 pub use diff::{Change, Detail, DetailLine, LineKind};
 use diff::{begin_file, note_cut, parse_patch, parse_show};
 
@@ -33,6 +36,10 @@ impl Commit {
     pub fn is_local_changes(&self) -> bool {
         self.oid == WORKTREE || self.oid == INDEX
     }
+
+    pub fn short(&self) -> &str {
+        self.oid.get(..10).unwrap_or(&self.oid)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,6 +47,16 @@ pub enum RefKind {
     Local,
     Remote,
     Tag,
+}
+
+impl RefKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "branch",
+            Self::Remote => "remote",
+            Self::Tag => "tag",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +149,7 @@ pub struct Repo {
     root: PathBuf,
     git_dir: PathBuf,
     bare: bool,
+    index: Arc<Mutex<()>>,
 }
 
 impl Repo {
@@ -161,11 +179,18 @@ impl Repo {
             root: root.into(),
             git_dir: git_dir.into(),
             bare,
+            index: Arc::default(),
         })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Hold this while changing the repository. `git diff` can lock the index too,
+    /// and git fails instead of waiting when it finds the lock taken.
+    pub fn lock(&self) -> MutexGuard<'_, ()> {
+        self.index.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn git(&self) -> Command {
@@ -467,11 +492,28 @@ impl Repo {
     }
 
     fn worktree_detail(&self) -> Result<Detail> {
+        let lock = self.lock();
         let (patch, cut) = self.patch(&["diff", "--no-textconv"], &[])?;
+        drop(lock);
         let mut detail = Detail::default();
         parse_patch(&String::from_utf8_lossy(&patch), &mut detail);
         detail.patch = patch;
         note_cut(&mut detail, cut);
+
+        // Git leaves out conflicts it has no combined diff for, such as a deleted file.
+        for (path, stages) in self.unmerged(&["--unmerged"])? {
+            if let Some(file) = detail.files.iter_mut().find(|f| f.sources[0] == path) {
+                file.status = 'U';
+                continue;
+            }
+            begin_file(&mut detail, path, 'U');
+            let text = if stages[1] && stages[2] {
+                "conflict without a diff, press x to choose a version"
+            } else {
+                "deleted on one side and changed on the other, press x to choose"
+            };
+            detail.lines.push(DetailLine::new(LineKind::Note, text));
+        }
 
         let list = self.output(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         let paths: Vec<&str> = list.split('\0').filter(|p| !p.is_empty()).collect();
@@ -799,8 +841,13 @@ mod tests {
     fn stages_and_unstages_single_lines() {
         let old = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n";
         let new = b"1\nnew a\nnew b\n3\n4\n5\n6\n7\n8\n9\n10\n11\nend\n12\n";
-        let (repo, dir) = stage_lines("a \"b\".txt", old, new, &["new b", "end"]);
-        let name = "a \"b\".txt";
+        // Git quotes this name in patches. Windows doesn't allow quotes in names.
+        let name = if cfg!(windows) {
+            "a ğ.txt"
+        } else {
+            "a \"b\".txt"
+        };
+        let (repo, dir) = stage_lines(name, old, new, &["new b", "end"]);
         let both = b"1\n2\nnew b\n3\n4\n5\n6\n7\n8\n9\n10\n11\nend\n12\n";
         assert_eq!(cached(dir.path(), name), both);
 

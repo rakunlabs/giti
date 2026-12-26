@@ -5,47 +5,39 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-    runs-on: ${{ matrix.os }}
+  release:
+    runs-on: ubuntu-latest
     env:
-      TARGET: ${{ matrix.target }}
+      # The oldest macOS that the binaries run on.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag matches Cargo.toml
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: rustup target add "$TARGET"
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo test --locked
-      - run: cargo build --release --locked --target "$TARGET"
-      - run: tar -czf "giti-$TARGET.tar.gz" -C "target/$TARGET/release" giti -C "$GITHUB_WORKSPACE" LICENSE README.md
-      - uses: actions/upload-artifact@v7
-        with:
-          name: giti-${{ matrix.target }}
-          path: giti-*.tar.gz
-          if-no-files-found: error
-
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          merge-multiple: true
-      - run: sha256sum giti-*.tar.gz > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes giti-*.tar.gz SHA256SUMS
+      # Zig links for every system, so this doesn't have to wait for macOS runners.
+      - name: Install Zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.1 cargo-zigbuild==0.25.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          mkdir dist
+          for target in {x86_64,aarch64}-unknown-linux-musl {x86_64,aarch64}-apple-darwin x86_64-pc-windows-gnu; do
+            rustup target add "$target"
+            cargo zigbuild --release --locked --target "$target"
+            out="target/$target/release"
+            case "$target" in
+              *windows*) zip -j "dist/giti-$target.zip" "$out/giti.exe" LICENSE README.md ;;
+              *) tar -czf "dist/giti-$target.tar.gz" -C "$out" giti -C "$GITHUB_WORKSPACE" LICENSE README.md ;;
+            esac
+          done
+          cd dist && sha256sum giti-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,7 +1,7 @@
 //! Commands that change the repository, and the menus that lead to them.
 
-use super::{Action, App, Command, Event, Focus, Item, Picker};
-use crate::git::{Change, INDEX, Operation, Ref, RefKind};
+use super::{Action, App, Command, Event, Focus, Item, Picker, Prompt, Question, with_cancel};
+use crate::git::{Change, INDEX, Operation, Ref, RefKind, Repo, Resolution, Side};
 
 impl App {
     /// Starts an operation, or hands it to the main loop if it needs the terminal.
@@ -14,9 +14,95 @@ impl App {
             self.running = true;
             let (repo, events) = (self.repo.clone(), self.events.clone());
             std::thread::spawn(move || {
+                let _lock = repo.lock();
                 let result = repo.run(&operation).map_err(|e| e.to_string());
                 let _ = events.send(Event::Finished(operation, result));
             });
+        }
+    }
+
+    /// Acts on what was typed into a prompt.
+    pub(super) fn answer(&mut self, question: Question, text: &str) {
+        let operation = match question {
+            Question::Branch(oid) => {
+                let args = ["switch", "--no-track", "-c", text, &oid];
+                Operation::new(&args, format!("Created {text}")).moving_head()
+            }
+            Question::StashMessage => {
+                let mut args = vec!["stash", "push", "--include-untracked"];
+                if !text.is_empty() {
+                    args.extend(["-m", text]);
+                }
+                Operation::new(&args, "Stashed all changes").moving_head()
+            }
+            Question::Tag(oid) => {
+                let title = format!("Message for {text} (optional)");
+                let question = Question::TagMessage(text.to_owned(), oid);
+                self.prompt = Some(Prompt::new(title, question));
+                return;
+            }
+            Question::TagMessage(name, oid) => {
+                let done = format!("Created tag {name}");
+                if text.is_empty() {
+                    Operation::new(&["tag", "--no-sign", "--", &name, &oid], done)
+                } else {
+                    Operation::new(&["tag", "-m", text, "--", &name, &oid], done).in_terminal()
+                }
+            }
+        };
+        self.operate(operation);
+    }
+
+    pub(super) fn commit(&mut self) {
+        // Finishing a merge can need a commit without any changes.
+        if self.status.staged == 0 && self.refs.unfinished.is_none() {
+            self.notice = Some("Nothing is staged, press s on a change first".into());
+            return;
+        }
+        let commit = Operation::new(&["commit"], "Committed");
+        self.operate(commit.in_terminal().moving_head());
+    }
+
+    pub(super) fn amend(&mut self) {
+        if self.refs.head.is_none() {
+            self.notice = Some("There is no commit to amend".into());
+            return;
+        }
+        let amend = Operation::new(&["commit", "--amend"], "Amended the last commit");
+        let amend = amend.in_terminal().moving_head();
+        match &self.refs.upstream {
+            Some(upstream) if upstream.ahead == 0 => {
+                let title = format!("This commit is already in {}", upstream.name);
+                self.confirm(
+                    title,
+                    vec![("Amend it anyway".into(), Action::Operate(amend))],
+                );
+            }
+            _ => self.operate(amend),
+        }
+    }
+
+    /// The command that is in progress, or a notice that there is none.
+    fn unfinished(&mut self) -> Option<&'static str> {
+        if self.refs.unfinished.is_none() {
+            self.notice = Some("No merge or rebase is in progress".into());
+        }
+        self.refs.unfinished
+    }
+
+    pub(super) fn continue_unfinished(&mut self) {
+        if let Some(name) = self.unfinished() {
+            let next = Operation::new(&[name, "--continue"], format!("Continued {name}"));
+            self.operate(next.in_terminal().moving_head());
+        }
+    }
+
+    pub(super) fn abort_unfinished(&mut self) {
+        if let Some(name) = self.unfinished() {
+            let abort = Operation::new(&[name, "--abort"], format!("Aborted {name}"));
+            let label = format!("Abort {name} and lose its changes");
+            let options = vec![(label, Action::Operate(abort.moving_head()))];
+            self.confirm(format!("Abort {name}?"), options);
         }
     }
 
@@ -30,18 +116,13 @@ impl App {
             .filter_map(|r| {
                 Some(Item {
                     label: r.name.clone(),
-                    hint: match r.kind {
-                        RefKind::Local => "branch",
-                        RefKind::Remote => "remote",
-                        RefKind::Tag => "tag",
-                    }
-                    .into(),
+                    hint: r.kind.label().into(),
                     action: action(r)?,
                 })
             })
             .collect();
         if items.is_empty() {
-            self.notice = Some("There are no other branches".into());
+            self.notice = Some("There are no branches or tags to choose from".into());
         } else {
             self.picker = Some(Picker::new(title, items));
         }
@@ -53,6 +134,7 @@ impl App {
             .filter(|r| r.kind == RefKind::Local)
             .map(|r| r.name.clone())
             .collect();
+        let remotes = self.repo.remotes().unwrap_or_default();
         self.pick_ref("Check out".into(), |r| {
             let done = format!("Checked out {}", r.name);
             let operation = match r.kind {
@@ -60,7 +142,7 @@ impl App {
                 RefKind::Local => Operation::new(&["switch", &r.name], done),
                 RefKind::Remote => {
                     // Its local branch is already in the list.
-                    let (_, name) = r.name.split_once('/')?;
+                    let (_, name) = split_remote(&remotes, &r.name)?;
                     if local.iter().any(|l| l == name) {
                         return None;
                     }
@@ -96,28 +178,86 @@ impl App {
     }
 
     pub(super) fn pick_deletion(&mut self) {
-        self.pick_ref("Delete branch".into(), |r| {
-            if r.current || r.kind != RefKind::Local {
+        let remotes = self.repo.remotes().unwrap_or_default();
+        self.pick_ref("Delete".into(), |r| {
+            if r.current {
                 return None;
             }
-            let revision = format!("refs/heads/{}", r.name);
-            let delete = |flag: &str| {
-                let args = ["branch", flag, "--", &r.name];
-                let delete = Operation::new(&args, format!("Deleted {}", r.name));
-                Action::Operate(delete.expecting(&revision, &r.oid))
+            let mut options = Vec::new();
+            match r.kind {
+                RefKind::Local => {
+                    let revision = format!("refs/heads/{}", r.name);
+                    let delete = |flag: &str| {
+                        let args = ["branch", flag, "--", &r.name];
+                        let delete = Operation::new(&args, format!("Deleted {}", r.name));
+                        Action::Operate(delete.expecting(&revision, &r.oid))
+                    };
+                    options.push(("Delete if it is merged".into(), delete("-d")));
+                    options.push(("Delete even if commits are lost".into(), delete("-D")));
+                }
+                RefKind::Remote => {
+                    let (remote, name) = split_remote(&remotes, &r.name)?;
+                    // Fails if someone has pushed to it since the last fetch.
+                    let lease = format!("--force-with-lease=refs/heads/{name}:{}", r.oid);
+                    let refspec = format!(":refs/heads/{name}");
+                    let args = ["push", &lease, remote, &refspec];
+                    let delete = Operation::new(&args, format!("Deleted {}", r.name));
+                    options.push((
+                        format!("Delete it on {remote} for everyone"),
+                        Action::Operate(delete.in_terminal()),
+                    ));
+                }
+                RefKind::Tag => {
+                    let args = ["tag", "-d", "--", &r.name];
+                    let delete = Operation::new(&args, format!("Deleted tag {}", r.name));
+                    let revision = format!("refs/tags/{}^{{}}", r.name);
+                    options.push((
+                        "Delete it here".into(),
+                        Action::Operate(delete.expecting(&revision, &r.oid)),
+                    ));
+                    for remote in &remotes {
+                        let refspec = format!(":refs/tags/{}", r.name);
+                        let done = format!("Deleted tag {} on {remote}", r.name);
+                        let delete = Operation::new(&["push", remote, &refspec], done);
+                        options.push((
+                            format!("Delete it on {remote} for everyone"),
+                            Action::Operate(delete.in_terminal()),
+                        ));
+                    }
+                }
+            }
+            Some(Action::Menu(
+                format!("Delete {}?", r.name),
+                with_cancel(options),
+            ))
+        });
+    }
+
+    pub(super) fn pick_tag_to_push(&mut self) {
+        let remotes = self.repo.remotes().unwrap_or_default();
+        if remotes.is_empty() {
+            self.notice = Some("This repository has no remote".into());
+            return;
+        }
+        self.pick_ref("Push tag".into(), |r| {
+            if r.kind != RefKind::Tag {
+                return None;
+            }
+            let push = |remote: &String| {
+                let full = format!("refs/tags/{}", r.name);
+                let done = format!("Pushed tag {} to {remote}", r.name);
+                Action::Operate(Operation::new(&["push", remote, &full], done).in_terminal())
             };
-            let options = vec![
-                ("Cancel".into(), Action::Cancel),
-                ("Delete if it is merged".into(), delete("-d")),
-                ("Delete even if commits are lost".into(), delete("-D")),
-            ];
-            Some(Action::Menu(format!("Delete {}?", r.name), options))
+            if let [remote] = &remotes[..] {
+                return Some(push(remote));
+            }
+            let options = remotes.iter().map(|r| (r.clone(), push(r))).collect();
+            Some(Action::Menu(format!("Push {} to", r.name), options))
         });
     }
 
     pub(super) fn cherry_pick(&mut self) {
-        let commit = self.commits.get(self.selected);
-        let Some(commit) = commit.filter(|c| !c.is_local_changes()) else {
+        let Some(commit) = self.selected_commit() else {
             self.notice = Some("Select a commit first".into());
             return;
         };
@@ -126,7 +266,7 @@ impl App {
             args.extend(["-m", "1"]);
         }
         args.push(&commit.oid);
-        let pick = Operation::new(&args, format!("Picked {}", &commit.oid[..10]));
+        let pick = Operation::new(&args, format!("Picked {}", commit.short()));
         self.operate(pick.in_terminal().moving_head());
     }
 
@@ -148,13 +288,10 @@ impl App {
                 let args = [&["stash"], args, &[&revision]].concat();
                 Action::Operate(Operation::new(&args, done).expecting(&revision, &stash.oid))
             };
-            let drop = vec![
-                ("Cancel".into(), Action::Cancel),
-                (
-                    "Drop it for good".into(),
-                    run(&["drop"], "Dropped the stash"),
-                ),
-            ];
+            let drop = with_cancel(vec![(
+                "Drop it for good".into(),
+                run(&["drop"], "Dropped the stash"),
+            )]);
             let options = vec![
                 (
                     "Pop: apply and remove".into(),
@@ -227,14 +364,13 @@ impl App {
         let force = Operation::new(&["push", &lease, &upstream.remote, &refspec], done);
         let title = format!("{} has diverged", upstream.name);
         let options = vec![
-            ("Cancel".into(), Action::Cancel),
             ("Pull first".into(), Action::Run(Command::Pull)),
             (
                 format!("Force push, remove {} remote commits", upstream.behind),
                 Action::Operate(force.in_terminal()),
             ),
         ];
-        self.menu(title, options);
+        self.confirm(title, options);
     }
 
     /// Pushes a branch for the first time.
@@ -268,16 +404,125 @@ impl App {
         let unstage = self.commits[self.selected].oid == INDEX;
         match self.stage_target(unstage) {
             Ok(change) => {
-                self.busy = true;
-                self.error = None;
-                let (repo, events) = (self.repo.clone(), self.events.clone());
-                std::thread::spawn(move || {
-                    let result = repo.change(unstage, &change).map_err(|e| e.to_string());
-                    let _ = events.send(Event::Changed(result));
-                });
+                self.change_files(move |repo| repo.change(unstage, &change));
             }
             Err(reason) => self.notice = Some(reason),
         }
+    }
+
+    /// Changes the index or the working tree in the background.
+    fn change_files(&mut self, change: impl FnOnce(&Repo) -> anyhow::Result<()> + Send + 'static) {
+        self.running = true;
+        self.error = None;
+        let (repo, events) = (self.repo.clone(), self.events.clone());
+        std::thread::spawn(move || {
+            let _lock = repo.lock();
+            let result = change(&repo).map_err(|e| e.to_string());
+            let _ = events.send(Event::Changed(result));
+        });
+    }
+
+    pub(super) fn resolve(&mut self, path: String, resolution: Resolution) {
+        if self.busy || self.running {
+            self.notice = Some("Wait for the last change to finish".into());
+        } else {
+            self.change_files(move |repo| repo.resolve(&path, &resolution));
+        }
+    }
+
+    /// Offers the ways to resolve the conflict at the cursor, or the next one.
+    pub(super) fn pick_resolution(&mut self) {
+        match self.resolutions() {
+            Ok((title, options)) => self.menu(title, options),
+            Err(reason) => self.notice = Some(reason),
+        }
+    }
+
+    fn resolutions(&mut self) -> Result<(String, Vec<(String, Action)>), String> {
+        if !self.local_selected() {
+            return Err("Select the uncommitted changes first".into());
+        }
+        let staged = self.commits[self.selected].oid == INDEX;
+        let current = self.current_file();
+        let detail = self.loaded_detail().ok_or("The diff is still loading")?;
+        if staged {
+            let path = current.map(|i| detail.files[i].sources[0].clone());
+            let path = path.filter(|p| self.repo.can_reopen(p));
+            let path = path.ok_or("This file had no conflict that can be brought back")?;
+            let title = format!("Resolve {path} again?");
+            let reopen = Action::Resolve(path, Resolution::Reopen);
+            let options = vec![("Bring the conflict back, lose edits".into(), reopen)];
+            return Ok((title, with_cancel(options)));
+        }
+
+        let is_conflict = |i: &usize| detail.files[*i].status == 'U';
+        let here = current.filter(is_conflict);
+        let file = here.or_else(|| (0..detail.files.len()).find(is_conflict));
+        let file = file.ok_or("There are no conflicts")?;
+        let path = detail.files[file].sources[0].clone();
+        let line = here.and_then(|file| {
+            let end = detail.file_lines(file).end;
+            let mut below = detail.lines[self.diff_cursor..end].iter();
+            below.find_map(|l| l.new)
+        });
+        if here.is_none() {
+            self.show_file(file);
+        }
+
+        let conflict = self.repo.conflict(&path).map_err(|e| e.to_string())?;
+        let act = |resolution| Action::Resolve(path.clone(), resolution);
+        let mut options = Vec::new();
+        if !(conflict.ours && conflict.theirs) {
+            if conflict.ours || conflict.theirs {
+                let side = if conflict.ours {
+                    Side::Ours
+                } else {
+                    Side::Theirs
+                };
+                options.push(("Keep the file".into(), act(Resolution::File(side))));
+            }
+            let side = if conflict.ours {
+                Side::Theirs
+            } else {
+                Side::Ours
+            };
+            options.push(("Delete the file".into(), act(Resolution::File(side))));
+            return Ok((format!("{path} was deleted on one side"), options));
+        }
+
+        let blocks = &conflict.blocks;
+        let next = blocks
+            .iter()
+            .position(|b| line.is_some_and(|line| *b.lines.end() >= line))
+            .unwrap_or(0);
+        let name = |label: Option<&String>, fallback: &str| match label {
+            Some(label) if !label.is_empty() => label.clone(),
+            _ => fallback.to_owned(),
+        };
+        let ours = name(blocks.get(next).map(|b| &b.ours), "HEAD");
+        let theirs = name(blocks.get(next).map(|b| &b.theirs), "the other side");
+        if let Some(block) = blocks.get(next).filter(|b| b.sides.is_some()) {
+            let keep = |side| act(Resolution::Block(block.clone(), side));
+            options.push((format!("Keep {ours}"), keep(Side::Ours)));
+            options.push((format!("Keep {theirs}"), keep(Side::Theirs)));
+            options.push((format!("Keep both, {ours} first"), keep(Side::Both)));
+        }
+        let whole = |side| act(Resolution::File(side));
+        options.push((format!("Whole file from {ours}"), whole(Side::Ours)));
+        options.push((format!("Whole file from {theirs}"), whole(Side::Theirs)));
+        options.push(("Stage the file as it is".into(), act(Resolution::Mark)));
+        options.push((
+            "Start this file over, lose edits".into(),
+            act(Resolution::Reopen),
+        ));
+        let title = match blocks.get(next) {
+            Some(block) if block.sides.is_none() => {
+                format!("Line {} needs an editor: {path}", block.lines.start())
+            }
+            Some(_) => format!("Conflict {} of {} in {path}", next + 1, blocks.len()),
+            None => format!("Conflict in {path}"),
+        };
+        Ok((title, options))
     }
 
     fn stage_target(&self, unstage: bool) -> Result<Change, String> {
@@ -290,6 +535,14 @@ impl App {
         }
         let file = self.current_file().ok_or("Select a file first")?;
         let whole = Change::Paths(detail.files[file].sources.clone());
+        if detail.files[file].status == 'U' {
+            let conflict = self.repo.conflict(&detail.files[file].sources[0]);
+            let conflict = conflict.map_err(|e| e.to_string())?;
+            if !conflict.blocks.is_empty() || !conflict.ours || !conflict.theirs {
+                return Err("This file still has conflicts, press x to resolve them".into());
+            }
+            return Ok(whole);
+        }
         if self.focus == Focus::Files {
             return Ok(whole);
         }
@@ -310,4 +563,13 @@ impl App {
         let change = detail.select(file, lines, unstage);
         change.map_err(|e| e.to_string())
     }
+}
+
+/// Splits `origin/feat/x` into the remote and its branch. Remote names can have slashes too.
+pub(super) fn split_remote<'a>(remotes: &'a [String], name: &'a str) -> Option<(&'a str, &'a str)> {
+    let matches = remotes.iter().filter_map(|remote| {
+        let branch = name.strip_prefix(remote.as_str())?.strip_prefix('/')?;
+        Some((remote.as_str(), branch))
+    });
+    matches.max_by_key(|(remote, _)| remote.len())
 }

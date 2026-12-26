@@ -1,4 +1,6 @@
+use super::operations::split_remote;
 use super::*;
+use crossterm::event::KeyCode;
 use std::path::Path;
 use std::process::Command as Process;
 use std::sync::mpsc::Receiver;
@@ -38,6 +40,7 @@ impl Session {
             ("commit.gpgSign", "false"),
             ("core.hooksPath", "/dev/null"),
             ("core.editor", "true"),
+            ("core.autocrlf", "false"),
         ] {
             git(&work, &["config", key, value]);
         }
@@ -60,7 +63,15 @@ impl Session {
         let mut polled = false;
         loop {
             if let Some(operation) = self.app.terminal.take() {
-                let output = self.app.repo.command(&operation).output().unwrap();
+                let lock = self.app.repo.lock();
+                let output = self
+                    .app
+                    .repo
+                    .command(&operation)
+                    .env("GIT_EDITOR", "true")
+                    .output()
+                    .unwrap();
+                drop(lock);
                 self.app.finish(operation, output.status.success());
             }
             self.app.request_detail();
@@ -89,7 +100,10 @@ impl Session {
     }
 
     fn choose(&mut self, label: &str) {
-        let picker = self.app.picker.as_mut().expect("a menu");
+        assert_eq!(self.app.error, None, "before {label}");
+        let notice = self.app.notice.clone();
+        let picker = self.app.picker.as_mut();
+        let picker = picker.unwrap_or_else(|| panic!("no menu for {label}: {notice:?}"));
         let found = picker
             .shown
             .iter()
@@ -224,4 +238,150 @@ fn pushes_pulls_and_forces_only_what_was_shown() {
     s.choose("Force push, remove 2");
     assert_eq!(git(&origin, &["log", "-1", "--format=%s"]), "local");
     assert_eq!(s.app.refs.upstream.as_ref().unwrap().behind, 0);
+}
+
+/// Merges `feat` into `main` with two conflicts in `f`, and `gone` deleted on one side.
+fn conflicted() -> Session {
+    let mut s = Session::new();
+    let work = s.work();
+    let text = |a: &str, b: &str| format!("{a}\n2\n3\n4\n5\n6\n7\n8\n9\n{b}\n");
+    std::fs::write(work.join("gone"), "gone").unwrap();
+    commit(&work, "f", &text("1", "10"));
+    git(&work, &["checkout", "-qb", "feat"]);
+    git(&work, &["rm", "-q", "gone"]);
+    commit(&work, "f", &text("one theirs", "ten theirs"));
+    git(&work, &["checkout", "-q", "main"]);
+    std::fs::write(work.join("gone"), "changed").unwrap();
+    commit(&work, "f", &text("one ours", "ten ours"));
+    s.press("r");
+    s.press("m");
+    s.choose("feat");
+    s.press("g");
+    s
+}
+
+#[test]
+fn conflicts_are_resolved_one_by_one() {
+    let mut s = conflicted();
+    assert!(s.app.has_conflicts());
+    s.app.focus = Focus::Files;
+    s.press("s");
+    assert!(
+        s.app
+            .notice
+            .as_ref()
+            .unwrap()
+            .contains("still has conflicts")
+    );
+
+    s.press("x");
+    assert_eq!(s.app.picker.as_ref().unwrap().title, "Conflict 1 of 2 in f");
+    s.choose("Keep feat");
+    s.press("x");
+    assert_eq!(s.app.picker.as_ref().unwrap().title, "Conflict 1 of 1 in f");
+    s.choose("Keep both");
+    let text = std::fs::read_to_string(s.work().join("f")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        (lines[0], lines[9], lines[10]),
+        ("one theirs", "ten ours", "ten theirs")
+    );
+
+    s.press("x");
+    s.choose("Delete the file");
+    assert_eq!(git(&s.work(), &["ls-files", "-u"]), "");
+    assert!(!s.work().join("gone").exists());
+
+    // Everything is staged now, and the conflict can still be brought back.
+    let staged = s.app.commits.iter().position(|c| c.oid == INDEX).unwrap();
+    s.app.select(staged);
+    s.settle();
+    let f = s
+        .app
+        .loaded_detail()
+        .unwrap()
+        .files
+        .iter()
+        .position(|f| f.path == "f");
+    s.app.show_file(f.unwrap());
+    s.press("x");
+    s.choose("Bring the conflict back");
+    assert_eq!(s.app.status.unstaged, 1);
+    s.app.select(0);
+    s.settle();
+    s.press("x");
+    s.choose("Whole file from ours");
+    let text = std::fs::read_to_string(s.work().join("f")).unwrap();
+    assert!(text.starts_with("one ours\n") && text.ends_with("ten ours\n"));
+
+    s.press("C");
+    assert_eq!(s.app.refs.unfinished, None);
+    assert_eq!(s.app.commits[s.app.selected].parents.len(), 2);
+}
+
+#[test]
+fn the_conflict_under_the_cursor_is_offered() {
+    let mut s = conflicted();
+    let detail = s.app.loaded_detail().unwrap();
+    let line = detail.lines.iter().position(|l| l.text == "ten ours");
+    s.app.diff_cursor = line.unwrap();
+    s.press("x");
+    assert_eq!(s.app.picker.as_ref().unwrap().title, "Conflict 2 of 2 in f");
+}
+
+#[test]
+fn tags_and_remote_branches_are_shared_and_deleted() {
+    let mut s = Session::new();
+    let origin = s.root.path().join("origin");
+    s.press("P");
+    s.press("Tv1\n\n");
+    s.press("Tv2\nSecond version\n");
+    assert_eq!(git(&s.work(), &["cat-file", "-t", "v1"]), "commit");
+    assert_eq!(git(&s.work(), &["cat-file", "-t", "v2"]), "tag");
+    s.app.run(Command::PushTag);
+    s.choose("v2");
+    assert_eq!(git(&origin, &["tag"]), "v2");
+    s.press("D");
+    s.choose("v2");
+    s.choose("on origin");
+    s.press("D");
+    s.choose("v2");
+    s.choose("Delete it here");
+    assert_eq!(git(&origin, &["tag"]), "");
+    assert_eq!(git(&s.work(), &["tag"]), "v1");
+
+    s.press("Bfeat\n");
+    s.press("P");
+    // Someone pushes to the branch, so deleting it must fail until the next fetch.
+    let other = s.root.path().join("other");
+    git(
+        s.root.path(),
+        &["clone", "-q", "-b", "feat", "origin", "other"],
+    );
+    git(&other, &["config", "user.name", "Bob"]);
+    git(&other, &["config", "user.email", "bob@example.com"]);
+    git(&other, &["config", "commit.gpgSign", "false"]);
+    commit(&other, "g", "new");
+    git(&other, &["push", "-q"]);
+    let branches = ["branch", "--format=%(refname:short)"];
+    for (fetch, left) in [(false, "feat\nmain"), (true, "main")] {
+        if fetch {
+            s.press("f");
+        }
+        s.press("D");
+        s.choose("origin/feat");
+        s.choose("on origin");
+        assert_eq!(git(&origin, &branches), left);
+    }
+}
+
+#[test]
+fn remote_names_can_have_slashes() {
+    let remotes = ["team".to_owned(), "team/x".to_owned()];
+    assert_eq!(
+        split_remote(&remotes, "team/x/feat"),
+        Some(("team/x", "feat"))
+    );
+    assert_eq!(split_remote(&remotes, "team/y"), Some(("team", "y")));
+    assert_eq!(split_remote(&remotes, "other/y"), None);
 }
