@@ -141,8 +141,7 @@ impl Detail {
             let mut any = false;
             let (mut old_ended, mut new_ended) = (false, false);
             let mut previous = None;
-            for i in start + 1..end {
-                let line = &self.lines[i];
+            for (i, line) in self.lines.iter().enumerate().take(end).skip(start + 1) {
                 let selected = selection.contains(&i);
                 let marker = match line.kind {
                     LineKind::Context => Some(b' '),
