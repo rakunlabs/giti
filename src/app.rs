@@ -12,9 +12,10 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::layout::Rect;
 
 use crate::git::{
-    Commit, Detail, INDEX, Operation, RefKind, Refs, Repo, Resolution, Status, WORKTREE,
+    Commit, Detail, INDEX, Operation, Ref, RefKind, Refs, Repo, Resolution, Status, WORKTREE,
 };
 use crate::graph::{Layout, Row};
+use crate::highlight::{Highlights, highlight};
 
 mod input;
 mod operations;
@@ -30,6 +31,7 @@ pub enum Event {
     Commits(u64, Vec<Commit>),
     Loaded(u64, Result<(), String>),
     Detail(u64, String, Result<Detail, String>),
+    Highlights(u64, String, Highlights),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -233,6 +235,8 @@ pub struct App {
     pub focus: Focus,
     pub zoom: bool,
     pub detail: Option<(String, Result<Detail, String>)>,
+    /// Colors for the code in `detail`, once they are ready.
+    pub highlights: Option<Highlights>,
     pub diff_scroll: usize,
     pub diff_cursor: usize,
     /// The other end of the line selection, while there is one.
@@ -290,6 +294,7 @@ impl App {
             focus: Focus::Graph,
             zoom: false,
             detail: None,
+            highlights: None,
             diff_scroll: 0,
             diff_cursor: 0,
             diff_anchor: None,
@@ -458,6 +463,13 @@ impl App {
                 self.diff_scroll = self.diff_scroll.min(self.diff_cursor);
                 self.diff_anchor = None;
                 self.detail = Some((oid, detail));
+                self.highlights = None;
+            }
+            Event::Highlights(g, oid, highlights)
+                if g == self.epoch.load(Ordering::Relaxed)
+                    && self.detail.as_ref().is_some_and(|(shown, _)| *shown == oid) =>
+            {
+                self.highlights = Some(highlights);
             }
             _ => {}
         }
@@ -554,7 +566,12 @@ impl App {
     }
 
     fn rebuild(&mut self) {
-        self.layout = Layout::new(self.refs.head.as_deref());
+        let branches = self
+            .refs
+            .by_oid
+            .values()
+            .filter_map(|refs| branch_name(refs));
+        self.layout = Layout::new(self.refs.head.as_deref(), branches);
         self.rows.clear();
         self.index.clear();
         self.search.matches.clear();
@@ -566,13 +583,7 @@ impl App {
     fn lay_out(&mut self, i: usize) {
         let commit = &self.commits[i];
         let refs = self.refs.by_oid.get(&commit.oid);
-        let branch = refs.and_then(|refs| {
-            let named = refs.iter().find(|r| r.kind != RefKind::Tag)?;
-            match named.kind {
-                RefKind::Remote => named.name.split_once('/').map(|(_, name)| name),
-                _ => Some(named.name.as_str()),
-            }
-        });
+        let branch = refs.and_then(|refs| branch_name(refs));
         let row = self.layout.push(&commit.oid, &commit.parents, branch);
         self.rows.push(row);
         self.index.insert(commit.oid.clone(), i);
@@ -891,19 +902,36 @@ fn with_cancel(mut options: Vec<(String, Action)>) -> Vec<(String, Action)> {
     options
 }
 
-/// Loads the diffs it is asked for, one at a time.
+/// Loads the diffs it is asked for, one at a time, and then their colors.
 fn spawn_details(repo: Repo, events: Sender<Event>) -> Sender<(u64, String)> {
     let (sender, requests) = mpsc::channel();
     std::thread::spawn(move || {
-        while let Ok(mut request) = requests.recv() {
+        let mut next = None;
+        // Local changes are read again and again, mostly without a difference.
+        let mut last: Option<(Detail, Highlights)> = None;
+        while let Some(mut request) = next.take().or_else(|| requests.recv().ok()) {
             // Moving quickly queues many commits, and only the last one is still wanted.
             while let Ok(newer) = requests.try_recv() {
                 request = newer;
             }
             let (epoch, oid): (u64, String) = request;
             let detail = repo.detail(&oid).map_err(|e| e.to_string());
-            if events.send(Event::Detail(epoch, oid, detail)).is_err() {
+            let event = Event::Detail(epoch, oid.clone(), detail.clone());
+            if events.send(event).is_err() {
                 break;
+            }
+            let Ok(detail) = detail else {
+                continue;
+            };
+            if last.as_ref().is_none_or(|(old, _)| *old != detail) {
+                let colors = highlight(&detail, || {
+                    next = requests.try_recv().ok();
+                    next.is_some()
+                });
+                last = colors.map(|colors| (detail, colors));
+            }
+            if let Some((_, colors)) = &last {
+                let _ = events.send(Event::Highlights(epoch, oid, colors.clone()));
             }
         }
     });
@@ -933,6 +961,15 @@ fn spawn_poll(repo: Repo, events: Sender<Event>, epoch: Arc<AtomicU64>) -> Sende
         }
     });
     sender
+}
+
+/// The branch that gives a commit its color.
+fn branch_name(refs: &[Ref]) -> Option<&str> {
+    let named = refs.iter().find(|r| r.kind != RefKind::Tag)?;
+    match named.kind {
+        RefKind::Remote => named.name.split_once('/').map(|(_, name)| name),
+        _ => Some(&named.name),
+    }
 }
 
 fn matches(commit: &Commit, query: &str) -> bool {

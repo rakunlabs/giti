@@ -72,11 +72,21 @@ struct Lane {
 #[derive(Default)]
 pub struct Layout {
     lanes: Vec<Option<Lane>>,
+    /// Colors of branches with a name, which other lanes leave alone if they can.
+    named: [bool; COLORS as usize],
+    /// When each color was last given to a lane without a name.
+    used: [usize; COLORS as usize],
+    given: usize,
 }
 
 impl Layout {
-    /// Keeps the first lane for the history of `head`.
-    pub fn new(head: Option<&str>) -> Self {
+    /// Keeps the first lane for the history of `head`. `branches` are all the names
+    /// that `push` will get.
+    pub fn new<'a>(head: Option<&str>, branches: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut named = [false; COLORS as usize];
+        for branch in branches {
+            named[usize::from(branch_color(branch))] = true;
+        }
         let lanes = head
             .map(|oid| {
                 Some(Lane {
@@ -87,7 +97,11 @@ impl Layout {
             })
             .into_iter()
             .collect();
-        Self { lanes }
+        Self {
+            lanes,
+            named,
+            ..Self::default()
+        }
     }
 
     pub fn push(&mut self, oid: &str, parents: &[String], branch: Option<&str>) -> Row {
@@ -101,7 +115,7 @@ impl Layout {
         let color = match (branch, &self.lanes[col]) {
             (Some(name), _) => branch_color(name),
             (None, Some(lane)) if !lane.hidden => lane.color,
-            _ => self.unused_color(),
+            _ => self.next_color(),
         };
 
         let mut cells = vec![Cell::default(); self.lanes.len() * 2];
@@ -142,7 +156,7 @@ impl Layout {
                 None => {
                     let lane = Lane {
                         target: parent.clone(),
-                        color: self.unused_color(),
+                        color: self.next_color(),
                         hidden: false,
                     };
                     // A lane that just ended here would look like it continues.
@@ -183,10 +197,18 @@ impl Layout {
         })
     }
 
-    fn unused_color(&self) -> u8 {
-        (1..COLORS)
-            .find(|c| !self.lanes.iter().flatten().any(|l| l.color == *c))
-            .unwrap_or(1 + (self.lanes.len() % (COLORS as usize - 1)) as u8)
+    /// Picks a color for a lane without a name: one that no lane has now, that no branch
+    /// owns, and that was used the longest ago.
+    fn next_color(&mut self) -> u8 {
+        let active = |c: u8| self.lanes.iter().flatten().any(|l| l.color == c);
+        let cost = |c: &u8| {
+            let i = usize::from(*c);
+            (active(*c), self.named[i], self.used[i])
+        };
+        let color = (1..COLORS).min_by_key(cost).unwrap_or(1);
+        self.given += 1;
+        self.used[usize::from(color)] = self.given;
+        color
     }
 }
 
@@ -218,7 +240,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn draw(head: Option<&str>, commits: &[(&str, &[&str])]) -> Vec<String> {
-        let mut layout = Layout::new(head);
+        let mut layout = Layout::new(head, []);
         commits
             .iter()
             .map(|(oid, parents)| {
@@ -280,6 +302,23 @@ mod tests {
     }
 
     #[test]
+    fn nearby_lanes_get_different_colors() {
+        let named = branch_color("feat");
+        let mut layout = Layout::new(None, ["feat"]);
+        let mut push = |oid: &str, parents: &[&str]| {
+            let parents: Vec<String> = parents.iter().map(|p| p.to_string()).collect();
+            layout.push(oid, &parents, None).color
+        };
+        // Two branches that never overlap, one after the other.
+        push("m2", &["m1", "b"]);
+        let b = push("b", &["m1"]);
+        push("m1", &["r", "a"]);
+        let a = push("a", &["r"]);
+        assert_ne!(a, b);
+        assert!(a != named && b != named);
+    }
+
+    #[test]
     fn main_and_master_share_the_first_color() {
         assert_eq!(branch_color("main"), 0);
         assert_eq!(branch_color("master"), 0);
@@ -292,7 +331,7 @@ mod tests {
         fn rows_connect(edges in prop::collection::vec(prop::collection::vec(1usize..6, 0..4), 1..40), head in 0usize..40) {
             let n = edges.len();
             let head = (head < n).then(|| head.to_string());
-            let mut layout = Layout::new(head.as_deref());
+            let mut layout = Layout::new(head.as_deref(), []);
             let mut previous: Vec<bool> = Vec::new();
             for (i, steps) in edges.iter().enumerate() {
                 let parents: Vec<String> =

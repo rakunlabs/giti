@@ -23,10 +23,10 @@ To install for all users, or to choose a version:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | sudo env GITI_INSTALL_DIR=/usr/local/bin sh
-curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GITI_VERSION=0.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GITI_VERSION=0.1.1 sh
 ```
 
-On Windows, download `giti-x86_64-pc-windows-gnu.zip` from the [latest release](https://github.com/rakunlabs/giti/releases/latest) and put `giti.exe` in a folder in your `PATH`.
+On Windows, download `giti-windows-x86_64.zip` from the [latest release](https://github.com/rakunlabs/giti/releases/latest) and put `giti.exe` in a folder in your `PATH`.
 
 You can also download any archive from the [releases page](https://github.com/rakunlabs/giti/releases), or build it with Rust 1.88 or newer:
 
@@ -34,7 +34,7 @@ You can also download any archive from the [releases page](https://github.com/ra
 cargo install --locked --git https://github.com/rakunlabs/giti
 ```
 
-giti runs your own `git`, so it has to be in your `PATH`. It looks best in a terminal with 24-bit color.
+The Linux binaries are static, so they run on any distribution. giti runs your own `git`, which has to be in your `PATH`. It looks best in a terminal with 24-bit color.
 
 ## Use
 

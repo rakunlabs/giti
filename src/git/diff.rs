@@ -81,6 +81,13 @@ impl Detail {
         }
     }
 
+    #[cfg(test)]
+    pub fn from_patch(patch: &str) -> Self {
+        let mut detail = Self::default();
+        parse_patch(patch, &mut detail);
+        detail
+    }
+
     /// The lines that belong to a file, starting with its header.
     pub fn file_lines(&self, file: usize) -> Range<usize> {
         let end = self

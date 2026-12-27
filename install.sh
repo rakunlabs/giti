@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs giti from GitHub Releases.
 #
-# GITI_VERSION      a version such as 0.1.0 (default: the latest)
+# GITI_VERSION      a version such as 0.1.1 (default: the latest)
 # GITI_INSTALL_DIR  where to put the binary (default: ~/.local/bin)
 set -eu
 
@@ -39,12 +39,12 @@ main() {
 
     case "$(uname -m)" in
         x86_64 | amd64) arch=x86_64 ;;
-        arm64 | aarch64) arch=aarch64 ;;
+        arm64 | aarch64) arch=arm64 ;;
         *) fail "there is no binary for $(uname -m), see $repo#install" ;;
     esac
     case "$(uname -s)" in
-        Linux) target="$arch-unknown-linux-musl" ;;
-        Darwin) target="$arch-apple-darwin" ;;
+        Linux) target="linux-$arch" ;;
+        Darwin) target="macos-$arch" ;;
         *) fail "there is no binary for $(uname -s), see $repo#install" ;;
     esac
 

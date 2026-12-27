@@ -1,6 +1,6 @@
 [package]
 name = "giti"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A terminal Git client that puts the commit graph first"
@@ -13,6 +13,8 @@ crossterm = { version = "0.29", features = ["osc52"] }
 nucleo-matcher = "0.3"
 ratatui = "0.30"
 signal-hook = "0.3"
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 unicode-width = "0.2"
 
 [dev-dependencies]

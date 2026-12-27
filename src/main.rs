@@ -1,6 +1,7 @@
 mod app;
 mod git;
 mod graph;
+mod highlight;
 mod ui;
 
 use std::io::{stdin, stdout};
@@ -23,7 +24,8 @@ PATH is any folder in a repository. It defaults to the current folder.
 
 Options:
   -h, --help       Show this help
-  -V, --version    Show the version";
+  -V, --version    Show the version
+      --licenses   Show the licenses of the bundled syntax definitions";
 
 fn main() -> Result<()> {
     let mut path = None;
@@ -35,6 +37,10 @@ fn main() -> Result<()> {
             }
             Some("-V" | "--version") => {
                 println!("giti {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Some("--licenses") => {
+                println!("{}", two_face::acknowledgement::listing().to_md());
                 return Ok(());
             }
             Some(flag) if flag.starts_with('-') => bail!("unknown option {flag}, see giti --help"),

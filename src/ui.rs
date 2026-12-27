@@ -15,6 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{App, Areas, Focus};
 use crate::git::{Commit, DetailLine, INDEX, LineKind, Ref, RefKind};
 use crate::graph::Row;
+use crate::highlight::Token;
 
 const BACKGROUND: Color = Color::from_u32(0x0a0a0a);
 const PANEL: Color = Color::from_u32(0x141414);
@@ -190,8 +191,11 @@ fn draw_commit(buf: &mut Buffer, app: &App, i: usize, line: Rect, now: i64) {
     let limit = graph_limit(line.width);
     let mut spans = graph_spans(row, commit, app.refs.head.as_deref(), limit);
     spans.push(Span::raw("  "));
-    // Labels may take half the row, so the subject stays readable.
-    let room = usize::from(line.width.saturating_sub(side)) / 2;
+    let left = Rect::new(line.x + 2, line.y, line.width.saturating_sub(side + 4), 1);
+    // Labels may take half the row, or more if the subject leaves space.
+    let taken: usize = spans.iter().map(Span::width).sum();
+    let spare = usize::from(left.width).saturating_sub(taken + commit.subject.width());
+    let room = spare.max(usize::from(left.width) / 2);
     spans.extend(label_spans(
         app,
         commit,
@@ -220,7 +224,6 @@ fn draw_commit(buf: &mut Buffer, app: &App, i: usize, line: Rect, now: i64) {
         };
         spans.push(Span::styled(format!("  {count}"), MUTED));
     }
-    let left = Rect::new(line.x + 2, line.y, line.width.saturating_sub(side + 4), 1);
     Line::from(spans).render(left, buf);
 
     if commit.is_local_changes() {
@@ -253,7 +256,9 @@ fn label_spans(app: &App, commit: &Commit, lane: Color, room: usize) -> Vec<Span
     for (n, r) in refs.iter().enumerate() {
         let label = ref_span(r, lane);
         used += label.width() + 1;
-        if n > 0 && used > room {
+        // Keeps space for the count, unless this is the last label.
+        let count = if n + 1 < refs.len() { 6 } else { 0 };
+        if n > 0 && used + count > room {
             let more = format!(" +{} ", refs.len() - n);
             spans.push(Span::styled(more, Style::new().fg(TEXT).bg(BORDER)));
             spans.push(Span::raw(" "));
@@ -327,7 +332,9 @@ fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
     let visible = detail.lines.iter().enumerate().skip(app.diff_scroll);
     for (y, (i, line)) in (inner.y..inner.bottom()).zip(visible) {
         let row = Rect::new(inner.x, y, inner.width, 1);
-        draw_detail_line(buf, row, line, digits, app.diff_column);
+        let tokens = app.highlights.as_ref().and_then(|h| h.get(i));
+        let tokens = tokens.map_or(&[][..], Vec::as_slice);
+        draw_detail_line(buf, row, line, tokens, digits, app.diff_column);
         if picked.is_some_and(|(first, last)| (first..=last).contains(&i)) {
             buf.set_style(row, Style::new().bg(PICKED));
         } else if app.focus == Focus::Diff && i == app.diff_cursor {
@@ -336,7 +343,14 @@ fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
     }
 }
 
-fn draw_detail_line(buf: &mut Buffer, row: Rect, line: &DetailLine, digits: usize, column: usize) {
+fn draw_detail_line(
+    buf: &mut Buffer,
+    row: Rect,
+    line: &DetailLine,
+    tokens: &[(usize, Token)],
+    digits: usize,
+    column: usize,
+) {
     let (color, background) = match line.kind {
         LineKind::Add => (GREEN, Some(ADDED)),
         LineKind::Delete => (RED, Some(DELETED)),
@@ -384,8 +398,42 @@ fn draw_detail_line(buf: &mut Buffer, row: Rect, line: &DetailLine, digits: usiz
     let (x, _) = buf.set_stringn(row.x, row.y, gutter, width, BORDER);
     let (x, _) = buf.set_stringn(x, row.y, sign, usize::from(row.right() - x), color);
     if x < row.right() {
-        let text: String = line.text.chars().skip(column).collect();
-        buf.set_stringn(x + 1, row.y, text, usize::from(row.right() - x - 1), color);
+        let area = Rect::new(x + 1, row.y, row.right() - x - 1, 1);
+        code_line(&line.text, tokens, color, column).render(area, buf);
+    }
+}
+
+/// Splits code into colored spans. Text without a token gets the color of the line.
+fn code_line<'a>(
+    text: &'a str,
+    tokens: &[(usize, Token)],
+    color: Color,
+    column: usize,
+) -> Line<'a> {
+    let mut start = text
+        .char_indices()
+        .nth(column)
+        .map_or(text.len(), |(i, _)| i);
+    let mut spans = Vec::with_capacity(tokens.len() + 1);
+    for (end, token) in tokens {
+        if let Some(part) = text.get(start..*end).filter(|part| !part.is_empty()) {
+            spans.push(Span::styled(part, token_color(*token)));
+            start = *end;
+        }
+    }
+    spans.push(Span::styled(&text[start..], color));
+    Line::from(spans)
+}
+
+fn token_color(token: Token) -> Color {
+    match token {
+        Token::Plain => TEXT,
+        Token::Comment => MUTED,
+        Token::Keyword => Color::from_u32(0xb294e6),
+        Token::String => GREEN,
+        Token::Constant => Color::from_u32(0xf5a742),
+        Token::Function => PRIMARY,
+        Token::Type => YELLOW,
     }
 }
 
@@ -703,7 +751,7 @@ mod tests {
         }));
         let row = &screen(&mut app, 100, 20)[0];
         assert!(
-            row.contains(" main   v1.0.1   v1.0.2   v1.0.3   +6  Merge search"),
+            row.contains(" main   v1.0.1   v1.0.2   v1.0.3   v1.0.4   +5  Merge search"),
             "{row}"
         );
     }
@@ -812,6 +860,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn code_can_be_scrolled_sideways() {
+        let tokens = [(3, Token::Keyword), (9, Token::Plain)];
+        let line = code_line("let ğ = 1", &tokens, RED, 2);
+        assert_eq!(line.to_string(), "t ğ = 1");
+        assert_eq!(line.spans[0].content, "t");
+        assert_eq!(code_line("ab", &tokens, RED, 9).to_string(), "");
+        assert_eq!(
+            code_line("aé", &[(2, Token::Plain)], RED, 0).to_string(),
+            "aé"
+        );
     }
 
     #[test]
