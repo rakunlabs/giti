@@ -1,6 +1,7 @@
 //! Application state and how it reacts to events.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -12,12 +13,15 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::layout::Rect;
 
 use crate::git::{
-    Commit, Detail, INDEX, Operation, Ref, RefKind, Refs, Repo, Resolution, Status, WORKTREE,
+    Change, Commit, Detail, FileCommit, INDEX, Operation, Ref, RefKind, Refs, Repo, Resolution,
+    Status, WORKTREE,
 };
 use crate::graph::{Layout, Row};
 use crate::highlight::{Highlights, highlight};
 
+mod edit;
 mod input;
+mod inspect;
 mod operations;
 
 const POLL: Duration = Duration::from_secs(2);
@@ -32,6 +36,7 @@ pub enum Event {
     Loaded(u64, Result<(), String>),
     Detail(u64, String, Result<Detail, String>),
     Highlights(u64, String, Highlights),
+    History(String, Result<Vec<FileCommit>, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +60,7 @@ pub enum Command {
     Zoom,
     Stage,
     SelectLines,
+    Discard,
     Commit,
     Amend,
     Checkout,
@@ -66,6 +72,10 @@ pub enum Command {
     Merge,
     Rebase,
     CherryPick,
+    Revert,
+    Reset,
+    Edit,
+    Undo,
     Continue,
     Abort,
     Stash,
@@ -75,6 +85,13 @@ pub enum Command {
     Push,
     Remotes,
     Upstream,
+    History,
+    Blame,
+    Compare,
+    Filter,
+    Browse,
+    RenameBranch,
+    Worktrees,
     Compact,
     Copy,
     Reload,
@@ -94,7 +111,12 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::PreviousFile, "Previous file in diff", "["),
     (Command::Zoom, "Toggle full-screen diff", "enter"),
     (Command::Stage, "Stage or unstage", "s"),
-    (Command::SelectLines, "Select lines to stage", "v"),
+    (
+        Command::SelectLines,
+        "Select lines to stage or discard",
+        "v",
+    ),
+    (Command::Discard, "Discard changes", "d"),
     (Command::Commit, "Commit staged changes", "C"),
     (Command::Amend, "Amend last commit", "A"),
     (Command::Checkout, "Check out branch or tag", "o"),
@@ -106,6 +128,10 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Merge, "Merge into current branch", "m"),
     (Command::Rebase, "Rebase current branch", "e"),
     (Command::CherryPick, "Cherry-pick this commit", ""),
+    (Command::Revert, "Revert this commit", "V"),
+    (Command::Reset, "Reset branch to this commit", "X"),
+    (Command::Edit, "Reword, squash, fix up or drop commit", "E"),
+    (Command::Undo, "Undo what changed this branch", "Z"),
     (Command::Continue, "Continue merge or rebase", ""),
     (Command::Abort, "Abort merge or rebase", ""),
     (Command::Stash, "Stash all changes", "S"),
@@ -115,6 +141,13 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Push, "Push", "P"),
     (Command::Remotes, "Show or change remotes", "R"),
     (Command::Upstream, "Show or change upstream", "t"),
+    (Command::History, "Show file history", "L"),
+    (Command::Blame, "Show who changed each line", "w"),
+    (Command::Compare, "Compare with branch or commit", "a"),
+    (Command::Filter, "Filter branches in the graph", "F"),
+    (Command::Browse, "Open in the browser", "W"),
+    (Command::RenameBranch, "Rename branch", ""),
+    (Command::Worktrees, "Show or change worktrees", ""),
     (Command::Compact, "Toggle lines between commits", "z"),
     (Command::Copy, "Copy commit SHA", "y"),
     (Command::Reload, "Reload repository", "r"),
@@ -129,6 +162,17 @@ pub enum Action {
     Resolve(String, Resolution),
     Menu(String, Vec<(String, Action)>),
     Ask(Prompt),
+    /// Goes to a commit and then to this file in its diff.
+    GotoFile(String, String),
+    /// Runs a command on the file with this position in the diff.
+    File(Command, usize),
+    /// Throws changes away, and with `true` also deletes new files.
+    Discard(Change, bool),
+    /// Shows what the second commit adds to the first.
+    Compare(String, String),
+    Filter(Option<Vec<String>>),
+    Open(String),
+    OpenWorktree(PathBuf),
     Copy(String),
     Cancel,
 }
@@ -152,6 +196,14 @@ pub enum Question {
     RemotePushUrl(String),
     /// New name of this remote.
     RemoteName(String),
+    /// New name of this branch.
+    BranchName(String),
+    /// Commit to compare this one with.
+    Compare(String),
+    /// Branch of a new worktree, which starts at this commit if the branch is new.
+    WorktreeBranch(String),
+    /// Folder of the new worktree for this branch and commit.
+    WorktreePath(String, String),
 }
 
 /// Asks for a line of text.
@@ -232,6 +284,20 @@ pub struct Search {
     pub matches: Vec<usize>,
 }
 
+/// Something other than its own diff to show for a commit.
+pub struct View {
+    /// The commit that has to stay selected.
+    pub commit: String,
+    /// What to ask `Repo::detail` for.
+    pub key: String,
+}
+
+/// Where to put the cursor once the diff arrives.
+enum Landing {
+    File(String),
+    Line(u32),
+}
+
 /// Where things were last drawn, for paging and the mouse.
 #[derive(Default)]
 pub struct Areas {
@@ -275,10 +341,18 @@ pub struct App {
     pub prompt: Option<Prompt>,
     pub areas: Areas,
     pub clipboard: Option<String>,
+    /// Asks the main loop to open this address in the browser.
+    pub open: Option<String>,
+    pub view: Option<View>,
+    /// Refs in the graph besides HEAD, or `None` for all.
+    pub filter: Option<Vec<String>>,
     /// Asks the main loop to run this in the terminal.
     pub terminal: Option<Operation>,
     pub quit: bool,
 
+    landing: Option<Landing>,
+    /// The file whose history is on its way.
+    awaiting: Option<String>,
     layout: Layout,
     index: HashMap<String, usize>,
     /// Select this commit once it has loaded.
@@ -331,6 +405,11 @@ impl App {
             prompt: None,
             areas: Areas::default(),
             clipboard: None,
+            open: None,
+            view: None,
+            filter: None,
+            landing: None,
+            awaiting: None,
             terminal: None,
             quit: false,
             layout: Layout::default(),
@@ -360,6 +439,7 @@ impl App {
 
         let (repo, events) = (self.repo.clone(), self.events.clone());
         let current = self.generation.clone();
+        let filter = self.filter.clone();
         std::thread::spawn(move || {
             let refs = match repo.refs() {
                 Ok(refs) => refs,
@@ -369,9 +449,14 @@ impl App {
                 }
             };
             let has_head = refs.head.is_some();
+            // A ref that was deleted would make git fail.
+            let filter = filter.map(|mut names| {
+                names.retain(|name| refs.all.iter().any(|r| r.full_name() == *name));
+                names
+            });
             let _ = events.send(Event::Refs(generation, refs));
 
-            let result = repo.log(has_head, |batch| {
+            let result = repo.log(has_head, filter.as_deref(), |batch| {
                 current.load(Ordering::Relaxed) == generation
                     && events.send(Event::Commits(generation, batch)).is_ok()
             });
@@ -416,7 +501,9 @@ impl App {
                 }
                 self.set_status(status);
                 // Editing a changed file again doesn't show in the status.
-                if self.local_selected() {
+                let view = self.view.as_ref();
+                let steady = view.is_some_and(|v| !v.key.starts_with(WORKTREE));
+                if self.local_selected() && !steady {
                     self.requested = None;
                 }
             }
@@ -445,6 +532,9 @@ impl App {
                 if let Some(refs) = self.pending.take() {
                     if std::mem::take(&mut self.follow_head) || self.target.is_none() {
                         self.target = refs.head.clone();
+                    }
+                    if let Some(names) = &mut self.filter {
+                        names.retain(|name| refs.all.iter().any(|r| r.full_name() == *name));
                     }
                     self.refs = refs;
                     self.commits.clear();
@@ -488,7 +578,9 @@ impl App {
                 self.diff_anchor = None;
                 self.detail = Some((oid, detail));
                 self.highlights = None;
+                self.land();
             }
+            Event::History(path, history) => self.show_history(&path, history),
             Event::Highlights(g, oid, highlights)
                 if g == self.epoch.load(Ordering::Relaxed)
                     && self.detail.as_ref().is_some_and(|(shown, _)| *shown == oid) =>
@@ -504,10 +596,14 @@ impl App {
         let Some(commit) = self.commits.get(self.selected) else {
             return;
         };
-        if self.requested.as_ref() == Some(&commit.oid) {
+        let moved = self.view.as_ref().is_some_and(|v| v.commit != commit.oid);
+        if moved && !self.loading {
+            self.view = None;
+        }
+        let oid = self.shown_key().unwrap_or_default().to_owned();
+        if self.requested.as_ref() == Some(&oid) {
             return;
         }
-        let oid = commit.oid.clone();
         // The same commit after a reload keeps its place in the diff.
         if self.detail.as_ref().is_none_or(|(shown, _)| *shown != oid) {
             self.diff_scroll = 0;
@@ -520,9 +616,39 @@ impl App {
         let _ = self.details.send((epoch, oid));
     }
 
+    /// What the lower half shows: the selected commit, or a view of it.
+    fn shown_key(&self) -> Option<&str> {
+        let oid = &self.commits.get(self.selected)?.oid;
+        let view = self.view.as_ref().filter(|v| v.commit == *oid);
+        Some(view.map_or(oid, |v| &v.key))
+    }
+
+    /// Moves the cursor to where the last jump wanted it.
+    fn land(&mut self) {
+        let Some(Ok(detail)) = self.current_detail() else {
+            return;
+        };
+        let line = match &self.landing {
+            None => return,
+            Some(Landing::File(path)) => {
+                let mut files = detail.files.iter();
+                files.find(|f| f.sources[0] == *path).map(|f| f.line)
+            }
+            Some(Landing::Line(n)) => detail.lines.iter().position(|l| l.new == Some(*n)),
+        };
+        let centered = matches!(self.landing, Some(Landing::Line(_)));
+        self.landing = None;
+        if let Some(line) = line {
+            let above = usize::from(self.areas.diff.height) / 2;
+            self.diff_cursor = line;
+            self.diff_scroll = line.saturating_sub(if centered { above } else { 0 });
+            self.diff_anchor = None;
+        }
+    }
+
     /// The selected commit's diff, or `None` while it loads.
     pub fn current_detail(&self) -> Option<&Result<Detail, String>> {
-        let oid = &self.commits.get(self.selected)?.oid;
+        let oid = self.shown_key()?;
         let (shown, detail) = self.detail.as_ref()?;
         (shown == oid).then_some(detail)
     }
@@ -656,7 +782,14 @@ impl App {
         match self.index.get(&oid) {
             Some(&i) => self.jump(i),
             None if self.loading => self.target = Some(oid),
-            None => self.notice = Some("Commit is not in this history".into()),
+            None => {
+                self.landing = None;
+                self.notice = Some(if self.filter.is_some() {
+                    "The filter hides this commit, press F to change it".into()
+                } else {
+                    "Commit is not in this history".into()
+                });
+            }
         }
     }
 
@@ -745,7 +878,8 @@ impl App {
                     None => Some(self.diff_cursor),
                 };
             }
-            Command::Commit => self.commit(),
+            Command::Discard => self.pick_discard(),
+            Command::Commit => self.commit_staged(),
             Command::Amend => self.amend(),
             Command::Checkout => self.pick_checkout(),
             Command::NewBranch => {
@@ -768,6 +902,10 @@ impl App {
             Command::Merge => self.pick_merge(),
             Command::Rebase => self.pick_rebase(),
             Command::CherryPick => self.cherry_pick(),
+            Command::Revert => self.revert(),
+            Command::Reset => self.pick_reset(),
+            Command::Edit => self.pick_edit(),
+            Command::Undo => self.pick_undo(),
             Command::Continue => self.continue_unfinished(),
             Command::Abort => self.abort_unfinished(),
             Command::Stash if self.status == Status::default() => {
@@ -787,6 +925,13 @@ impl App {
             Command::Push => self.push(),
             Command::Remotes => self.pick_remote(),
             Command::Upstream => self.pick_upstream(),
+            Command::History => self.pick_file_history(),
+            Command::Blame => self.blame(),
+            Command::Compare => self.pick_comparison(),
+            Command::Filter => self.pick_filter(),
+            Command::Browse => self.pick_web_page(),
+            Command::RenameBranch => self.pick_rename(),
+            Command::Worktrees => self.pick_worktree(),
             Command::Compact => {
                 self.compact = !self.compact;
                 self.select(self.selected);

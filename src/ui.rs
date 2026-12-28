@@ -13,7 +13,7 @@ use ratatui::widgets::Widget;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Areas, Focus};
-use crate::git::{Commit, DetailLine, INDEX, LineKind, Ref, RefKind};
+use crate::git::{Commit, DetailLine, INDEX, LineKind, Origin, Ref, RefKind};
 use crate::graph::Row;
 use crate::highlight::Token;
 
@@ -133,9 +133,7 @@ fn draw_graph(buf: &mut Buffer, app: &mut App, area: Rect) {
         return;
     }
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    let now = now();
     let end = (app.offset + app.visible_commits()).min(app.commits.len());
     let lines = (area.y..area.bottom()).step_by(app.row_height());
     for (y, i) in lines.zip(app.offset..end) {
@@ -334,13 +332,42 @@ fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
         let row = Rect::new(inner.x, y, inner.width, 1);
         let tokens = app.highlights.as_ref().and_then(|h| h.get(i));
         let tokens = tokens.map_or(&[][..], Vec::as_slice);
+        let above = i.checked_sub(1).filter(|_| y > inner.y);
+        let above = above.and_then(|i| detail.lines[i].origin.as_ref());
+        let row = match &line.origin {
+            Some(origin) => draw_origin(buf, row, origin, above == Some(origin)),
+            None => row,
+        };
         draw_detail_line(buf, row, line, tokens, digits, app.diff_column);
+        let row = Rect::new(inner.x, y, inner.width, 1);
         if picked.is_some_and(|(first, last)| (first..=last).contains(&i)) {
             buf.set_style(row, Style::new().bg(PICKED));
         } else if app.focus == Focus::Diff && i == app.diff_cursor {
             buf.set_style(row, Style::new().bg(BORDER));
         }
     }
+}
+
+/// Draws who last changed a line, unless the line above says the same. Returns the space left.
+fn draw_origin(buf: &mut Buffer, row: Rect, origin: &Origin, repeated: bool) -> Rect {
+    let width = if row.width >= 80 { 36 } else { 10 };
+    let width = width.min(row.width);
+    if !repeated {
+        let short = origin.oid.as_deref().and_then(|oid| oid.get(..8));
+        let short = short.unwrap_or("new line");
+        buf.set_stringn(row.x, row.y, short, width.into(), PRIMARY);
+        if width == 36 && origin.oid.is_some() {
+            buf.set_string(row.x + 10, row.y, fit(&origin.author, 14), TEXT);
+            let age = format!("{:>9}", age(now() - origin.time));
+            buf.set_string(row.x + 25, row.y, age, MUTED);
+        }
+    }
+    Rect::new(row.x + width, row.y, row.width - width, 1)
+}
+
+fn now() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| d.as_secs() as i64)
 }
 
 fn draw_detail_line(
@@ -390,11 +417,15 @@ fn draw_detail_line(
         }
     };
     let number = |n: Option<u32>| n.map_or(String::new(), |n| n.to_string());
-    let gutter = format!(
-        "{:>digits$} {:>digits$} ",
-        number(line.old),
-        number(line.new)
-    );
+    let gutter = if line.origin.is_some() {
+        format!("{:>digits$} ", number(line.new))
+    } else {
+        format!(
+            "{:>digits$} {:>digits$} ",
+            number(line.old),
+            number(line.new)
+        )
+    };
     let (x, _) = buf.set_stringn(row.x, row.y, gutter, width, BORDER);
     let (x, _) = buf.set_stringn(x, row.y, sign, usize::from(row.right() - x), color);
     if x < row.right() {
@@ -542,6 +573,9 @@ fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) -> Option<(u16, u16)> {
     } else if app.refs.branch.is_some() {
         spans.push(Span::styled(" (no upstream)", MUTED));
     }
+    if app.filter.is_some() {
+        spans.push(Span::styled("  filtered", YELLOW));
+    }
     if let Some(name) = app.refs.unfinished {
         spans.push(Span::styled(format!("  {name} in progress"), YELLOW));
     }
@@ -564,6 +598,13 @@ fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) -> Option<(u16, u16)> {
 
 /// The keys that matter most for what is selected.
 fn key_hints(app: &App) -> String {
+    if let Some(view) = &app.view {
+        return if view.key.contains(':') {
+            "enter go to commit  L file history  esc back ".into()
+        } else {
+            "[ ] files  esc back ".into()
+        };
+    }
     if !app.local_selected() {
         return "o checkout  m merge  u pull  P push  / search  ctrl+p commands ".into();
     }
@@ -578,7 +619,8 @@ fn key_hints(app: &App) -> String {
         Focus::Diff if app.diff_anchor.is_some() => "lines",
         Focus::Diff => "hunk",
     };
-    format!("tab focus  s {verb} {what}  v select lines  C commit  ctrl+p commands ")
+    let discard = if staged { "" } else { "d discard  " };
+    format!("tab focus  s {verb} {what}  {discard}v select lines  C commit  ctrl+p commands ")
 }
 
 fn draw_right(buf: &mut Buffer, area: Rect, from: u16, text: &str) {

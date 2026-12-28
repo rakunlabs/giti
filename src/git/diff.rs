@@ -1,11 +1,13 @@
 //! Parses diffs and builds patches from selected lines.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
 use super::clean;
 use super::conflict::marker as conflict_marker;
+use super::inspect::Origin;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LineKind {
@@ -28,6 +30,8 @@ pub struct DetailLine {
     pub old: Option<u32>,
     pub new: Option<u32>,
     pub text: String,
+    /// Who last changed the line, in a blame.
+    pub origin: Option<Arc<Origin>>,
     /// Index of the line in `Detail::patch`.
     raw: usize,
 }
@@ -39,6 +43,7 @@ impl DetailLine {
             old: None,
             new: None,
             text: text.into(),
+            origin: None,
             raw: 0,
         }
     }
@@ -106,7 +111,8 @@ impl Detail {
         Some(start..end)
     }
 
-    /// Builds the change for the selected lines of a file. `reverse` is for unstaging.
+    /// Builds the change for the selected lines of a file. `reverse` is for unstaging and
+    /// discarding.
     pub fn select(&self, file: usize, selection: Range<usize>, reverse: bool) -> Result<Change> {
         let change = &self.files[file];
         match change.status {
@@ -133,7 +139,7 @@ impl Detail {
             return Ok(Change::Paths(change.sources.clone()));
         }
         if reverse && change.status == 'D' {
-            bail!("Deleted files can only be unstaged whole");
+            bail!("Deleted files can only be taken whole");
         }
 
         let raw: Vec<&[u8]> = self.patch.split(|b| *b == b'\n').collect();
@@ -467,7 +473,7 @@ fn header_path(names: &str) -> String {
 }
 
 /// Undoes the C-style quoting git uses for paths with special characters.
-fn unquote(path: &str) -> String {
+pub(super) fn unquote(path: &str) -> String {
     let inner = path.strip_prefix('"').and_then(|p| p.strip_suffix('"'));
     let Some(inner) = inner else {
         return path.to_owned();

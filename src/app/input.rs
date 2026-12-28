@@ -8,6 +8,7 @@ use super::{Action, App, COMMANDS, Command, Focus, Search};
 impl App {
     pub(super) fn key(&mut self, key: KeyEvent) {
         self.notice = None;
+        self.awaiting = None;
         if !self.commits.is_empty() {
             self.error = None;
         }
@@ -50,6 +51,16 @@ impl App {
                     Some(Action::Operate(operation)) => self.operate(operation),
                     Some(Action::Resolve(path, resolution)) => self.resolve(path, resolution),
                     Some(Action::Menu(title, options)) => self.menu(title, options),
+                    Some(Action::GotoFile(oid, path)) => self.goto_file(oid, path),
+                    Some(Action::File(command, file)) => {
+                        self.show_file(file);
+                        self.run(command);
+                    }
+                    Some(Action::Discard(change, new_files)) => self.discard(change, new_files),
+                    Some(Action::Compare(base, tip)) => self.compare(&base, &tip),
+                    Some(Action::Filter(filter)) => self.set_filter(filter),
+                    Some(Action::Open(url)) => self.open = Some(url),
+                    Some(Action::OpenWorktree(path)) => self.open_worktree(&path),
                     Some(Action::Ask(prompt)) => self.prompt = Some(prompt),
                     Some(Action::Copy(text)) => {
                         self.notice = Some(format!("Copied {text}"));
@@ -141,6 +152,7 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => self.diff_column += 8,
             KeyCode::Tab => self.cycle_focus(true),
             KeyCode::BackTab => self.cycle_focus(false),
+            KeyCode::Enter if self.goto_origin() => {}
             KeyCode::Enter => self.run(Command::Zoom),
             KeyCode::Char('+' | '=') => self.resize(self.areas.graph.height + 1),
             KeyCode::Char('-') => self.resize(self.areas.graph.height.saturating_sub(1)),
@@ -148,7 +160,9 @@ impl App {
                 if self.diff_anchor.take().is_some() {
                     return;
                 }
-                if self.zoom {
+                if self.view.is_some() {
+                    self.close_view();
+                } else if self.zoom {
                     self.run(Command::Zoom);
                 } else if !self.search.query.is_empty() {
                     self.search = Search::default();

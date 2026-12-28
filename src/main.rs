@@ -6,6 +6,7 @@ mod ui;
 
 use std::io::{stdin, stdout};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -104,18 +105,25 @@ fn run_in_terminal(
     ratatui::restore();
     // Ctrl+C should stop git or a hook, not giti.
     let interrupt = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::default())?;
-    println!("git {}", operation.args.join(" "));
     let lock = repo.lock();
-    let status = repo.command(operation).status();
+    let mut step = operation;
+    let (status, succeeded) = loop {
+        println!("git {}", step.args.join(" "));
+        let status = repo.command(step).status();
+        let succeeded = matches!(&status, Ok(status) if status.success());
+        match &step.next {
+            Some(next) if succeeded => step = next,
+            _ => break (status, succeeded),
+        }
+    };
     drop(lock);
-    let succeeded = matches!(&status, Ok(status) if status.success());
     if !succeeded {
         if let Err(e) = status {
             println!("could not run git: {e}");
         }
         println!(
             "\ngit {} did not finish. Press enter to go back to giti.",
-            operation.args[0]
+            step.args[0]
         );
         let _ = stdin().read_line(&mut String::new());
     }
@@ -124,6 +132,33 @@ fn run_in_terminal(
     execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
     terminal.clear()?;
     Ok(succeeded)
+}
+
+/// Returns false if there is no way to open a browser, such as over SSH.
+fn open_in_browser(url: &str) -> bool {
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
+        ("rundll32", &["url.dll,FileProtocolHandler"])
+    } else if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else {
+        let has_display = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        if !has_display("DISPLAY") && !has_display("WAYLAND_DISPLAY") {
+            return false;
+        }
+        ("xdg-open", &[])
+    };
+    let child = Command::new(program)
+        .args(args)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    std::thread::spawn(move || child.wait());
+    true
 }
 
 fn run(terminal: &mut ratatui::DefaultTerminal, repo: git::Repo) -> Result<()> {
@@ -155,6 +190,14 @@ fn run(terminal: &mut ratatui::DefaultTerminal, repo: git::Repo) -> Result<()> {
             app.finish(operation, succeeded);
         }
         app.request_detail();
+        if let Some(url) = app.open.take() {
+            if open_in_browser(&url) {
+                app.notice = Some(format!("Opened {url}"));
+            } else {
+                app.notice = Some(format!("No browser here, copied {url}"));
+                app.clipboard = Some(url);
+            }
+        }
         if let Some(text) = app.clipboard.take() {
             execute!(
                 stdout(),

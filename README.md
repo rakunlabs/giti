@@ -76,7 +76,7 @@ Select `Uncommitted changes` or `Staged changes` at the top of the graph. `s` st
 | Diff | The hunk under the cursor |
 | Diff, after selecting lines with `v` | Only those lines |
 
-`C` commits and `A` amends the last commit. Both open your editor and run your hooks and signing as usual.
+`C` commits and `A` amends the last commit. `d` discards what has the focus in `Uncommitted changes`, after asking. Both `C` and `A` open your editor and run your hooks and signing as usual.
 
 ![Selected lines in the diff of uncommitted changes](docs/stage.png)
 
@@ -90,15 +90,35 @@ Select `Uncommitted changes` or `Staged changes` at the top of the graph. `s` st
 | `m` | Merge into the current branch |
 | `e` | Rebase the current branch onto another branch or a tag |
 | `S` `U` | Stash all changes, show stashes |
+| `V` | Revert the selected commit |
+| `X` | Move the current branch to the selected commit |
+| `F` | Choose which branches the graph shows |
 | `f` `u` `P` | Fetch, pull, push |
 | `R` | Show where the remotes point. Add, rename or remove one, or change its URL. |
 | `t` | Show which remote branch the current one follows, or change it |
 
-Pushing a tag, cherry-pick, and continuing or aborting a merge or rebase, are in the command list.
+Pushing a tag, cherry-pick, renaming a branch, worktrees, and continuing or aborting a merge or rebase, are in the command list.
 
 The bottom line shows the current branch and its upstream, such as `main → origin/main`, with the commits to push (`↑`) and pull (`↓`).
 
 giti asks before it deletes a branch or tag, removes a remote, drops a stash, aborts a merge or force pushes. A force push only replaces the remote commits it showed you. If someone pushed in the meantime, it fails.
+
+### Look closer
+
+| Key | Does |
+|---|---|
+| `L` | List the commits that changed a file, also under its old names |
+| `w` | Show who last changed each line of a file. `enter` goes to that commit. |
+| `a` | Show what the selected commit adds to a branch, tag or other commit, like a pull request does |
+| `W` | Open the commit, the repository or a new pull request in the browser |
+
+`esc` goes back to the commit's own diff.
+
+### Change history
+
+`E` on a commit of the current branch changes its message, squashes it into the one before, drops it, or adds the staged changes to it. The commits after it are replayed. This doesn't work across merges, and giti asks first if the commits are already in the upstream.
+
+`Z` lists what recently moved the current branch, such as commits, rebases and resets, and goes back to before any of them. It can't bring back changes that were never committed.
 
 ### Conflicts
 

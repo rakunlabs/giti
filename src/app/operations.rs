@@ -9,7 +9,10 @@ impl App {
         if self.busy || self.running {
             self.notice = Some("Wait for the last change to finish".into());
         } else if operation.terminal {
-            self.terminal = Some(operation);
+            match self.repo.check(&operation) {
+                Ok(()) => self.terminal = Some(operation),
+                Err(e) => self.error = Some(e.to_string()),
+            }
         } else {
             self.running = true;
             let (repo, events) = (self.repo.clone(), self.events.clone());
@@ -71,11 +74,27 @@ impl App {
                 let args = ["remote", "rename", "--", &name, text];
                 Operation::new(&args, format!("Renamed {name} to {text}"))
             }
+            Question::BranchName(name) => {
+                let args = ["branch", "-m", "--", &name, text];
+                Operation::new(&args, format!("Renamed {name} to {text}"))
+            }
+            Question::Compare(oid) => {
+                match self.repo.resolve_revision(text) {
+                    Ok(base) => self.compare(&base, &oid),
+                    Err(e) => self.notice = Some(e.to_string()),
+                }
+                return;
+            }
+            Question::WorktreeBranch(oid) => {
+                self.ask_worktree_path(text, oid);
+                return;
+            }
+            Question::WorktreePath(branch, oid) => self.add_worktree(&branch, &oid, text),
         };
         self.operate(operation);
     }
 
-    pub(super) fn commit(&mut self) {
+    pub(super) fn commit_staged(&mut self) {
         // Finishing a merge can need a commit without any changes.
         if self.status.staged == 0 && self.refs.unfinished.is_none() {
             self.notice = Some("Nothing is staged, press s on a change first".into());
@@ -129,7 +148,7 @@ impl App {
     }
 
     /// Offers refs that `action` accepts, the ones on the selected commit first.
-    fn pick_ref(&mut self, title: String, action: impl Fn(&Ref) -> Option<Action>) {
+    pub(super) fn pick_ref(&mut self, title: String, action: impl Fn(&Ref) -> Option<Action>) {
         let selected = self.commits.get(self.selected).map(|c| &c.oid);
         let mut refs: Vec<&Ref> = self.refs.all.iter().collect();
         refs.sort_by_key(|r| Some(&r.oid) != selected);
@@ -187,11 +206,10 @@ impl App {
                 return None;
             }
             // The short name reads better in the merge message, but has to be unique.
-            let name = match r.kind {
-                _ if names.iter().filter(|n| **n == r.name).count() < 2 => r.name.clone(),
-                RefKind::Local => format!("refs/heads/{}", r.name),
-                RefKind::Remote => format!("refs/remotes/{}", r.name),
-                RefKind::Tag => format!("refs/tags/{}", r.name),
+            let name = if names.iter().filter(|n| **n == r.name).count() < 2 {
+                r.name.clone()
+            } else {
+                r.full_name()
             };
             let merge =
                 Operation::new(&["merge", "--no-edit", &name], format!("Merged {}", r.name));
@@ -208,13 +226,8 @@ impl App {
             if r.current {
                 return None;
             }
-            let full = match r.kind {
-                RefKind::Local => format!("refs/heads/{}", r.name),
-                RefKind::Remote => format!("refs/remotes/{}", r.name),
-                RefKind::Tag => format!("refs/tags/{}", r.name),
-            };
             let done = format!("Rebased {branch} onto {}", r.name);
-            let rebase = Operation::new(&["rebase", &full], done);
+            let rebase = Operation::new(&["rebase", &r.full_name()], done);
             Some(Action::Operate(rebase.in_terminal().moving_head()))
         });
     }
@@ -522,7 +535,7 @@ impl App {
 
     /// Stages what has the focus: everything, a file, a hunk or the selected lines.
     pub(super) fn stage(&mut self) {
-        if !self.local_selected() {
+        if self.view.is_some() || !self.local_selected() {
             self.notice = Some("Select the uncommitted or staged changes first".into());
             return;
         }
@@ -539,7 +552,10 @@ impl App {
     }
 
     /// Changes the index or the working tree in the background.
-    fn change_files(&mut self, change: impl FnOnce(&Repo) -> anyhow::Result<()> + Send + 'static) {
+    pub(super) fn change_files(
+        &mut self,
+        change: impl FnOnce(&Repo) -> anyhow::Result<()> + Send + 'static,
+    ) {
         self.running = true;
         self.error = None;
         let (repo, events) = (self.repo.clone(), self.events.clone());
@@ -567,7 +583,7 @@ impl App {
     }
 
     fn resolutions(&mut self) -> Result<(String, Vec<(String, Action)>), String> {
-        if !self.local_selected() {
+        if self.view.is_some() || !self.local_selected() {
             return Err("Select the uncommitted changes first".into());
         }
         let staged = self.commits[self.selected].oid == INDEX;

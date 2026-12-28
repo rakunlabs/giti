@@ -10,10 +10,12 @@ use anyhow::{Context, Result, bail};
 
 mod conflict;
 mod diff;
+mod inspect;
 
 pub use conflict::{Resolution, Side};
 pub use diff::{Change, Detail, DetailLine, LineKind};
 use diff::{begin_file, note_cut, parse_patch, parse_show};
+pub use inspect::{FileCommit, Origin};
 
 /// Stand-ins for the rows above HEAD that show local changes.
 pub const WORKTREE: &str = "worktree";
@@ -65,6 +67,17 @@ pub struct Ref {
     pub kind: RefKind,
     pub current: bool,
     pub oid: String,
+}
+
+impl Ref {
+    pub fn full_name(&self) -> String {
+        let folder = match self.kind {
+            RefKind::Local => "heads",
+            RefKind::Remote => "remotes",
+            RefKind::Tag => "tags",
+        };
+        format!("refs/{folder}/{}", self.name)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -121,6 +134,9 @@ pub struct Operation {
     pub moves_head: bool,
     /// Refuses to run unless this revision still has this id.
     pub expect: Option<(String, String)>,
+    pub env: Vec<(String, String)>,
+    /// Runs afterwards, if this succeeds.
+    pub next: Option<Box<Operation>>,
 }
 
 impl Operation {
@@ -139,6 +155,18 @@ impl Operation {
 
     pub fn moving_head(mut self) -> Self {
         self.moves_head = true;
+        self
+    }
+
+    pub fn with_env(mut self, name: &str, value: String) -> Self {
+        self.env.push((name.to_owned(), value));
+        self
+    }
+
+    /// Runs `next` too, and shows its message instead.
+    pub fn followed_by(mut self, next: Self) -> Self {
+        self.done.clone_from(&next.done);
+        self.next = Some(Box::new(next));
         self
     }
 
@@ -367,16 +395,39 @@ impl Repo {
                 patch = bytes;
             }
         }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        // If git stops reading early, its own error below says why.
-        let _ = child.stdin.take().context("no stdin")?.write_all(patch);
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+        feed(&mut command, patch)
+    }
+
+    /// Throws away changes in the working tree. `new_files` also deletes untracked files.
+    pub fn discard(&self, change: &Change, new_files: bool) -> Result<()> {
+        match change {
+            Change::All => {
+                // Checkout fails if there is nothing it could restore.
+                if !self.output(&["diff", "--name-only"])?.is_empty() {
+                    self.output(&["checkout", "--", "."])?;
+                }
+                if new_files {
+                    self.output(&["clean", "-q", "-f", "-d"])?;
+                }
+            }
+            Change::Paths(paths) if new_files => {
+                for path in paths {
+                    self.output(&["clean", "-q", "-f", "--", path])?;
+                    if std::fs::symlink_metadata(self.root.join(path)).is_ok() {
+                        bail!("git did not delete {path}, it may be another repository");
+                    }
+                }
+            }
+            Change::Paths(paths) => {
+                let paths = paths.iter().map(String::as_str);
+                let args: Vec<&str> = ["checkout", "--"].into_iter().chain(paths).collect();
+                self.output(&args)?;
+            }
+            Change::Patch(bytes) => {
+                let mut command = self.git();
+                command.args(["apply", "--reverse", "--whitespace=nowarn", "-"]);
+                feed(&mut command, bytes)?;
+            }
         }
         Ok(())
     }
@@ -385,17 +436,24 @@ impl Repo {
     pub fn command(&self, operation: &Operation) -> Command {
         let mut command = Command::new("git");
         command.arg("-C").arg(&self.root).args(&operation.args);
+        command.envs(operation.env.iter().map(|(name, value)| (name, value)));
         command
     }
 
-    /// Runs an operation without the terminal.
-    pub fn run(&self, operation: &Operation) -> Result<()> {
+    /// Fails if the repository isn't what the operation expects.
+    pub fn check(&self, operation: &Operation) -> Result<()> {
         if let Some((revision, oid)) = &operation.expect {
             let now = self.output(&["rev-parse", "--verify", "--quiet", revision]);
             if now.ok().as_deref().map(str::trim) != Some(oid) {
                 bail!("The repository has changed, try again");
             }
         }
+        Ok(())
+    }
+
+    /// Runs an operation without the terminal.
+    pub fn run(&self, operation: &Operation) -> Result<()> {
+        self.check(operation)?;
         let output = self.command(operation).stdin(Stdio::null()).output()?;
         if !output.status.success() {
             let text = if output.stderr.trim_ascii().is_empty() {
@@ -409,7 +467,13 @@ impl Repo {
     }
 
     /// Streams history to `emit` in batches until it returns false.
-    pub fn log(&self, has_head: bool, mut emit: impl FnMut(Vec<Commit>) -> bool) -> Result<()> {
+    /// `filter` limits it to HEAD and these refs.
+    pub fn log(
+        &self,
+        has_head: bool,
+        filter: Option<&[String]>,
+        mut emit: impl FnMut(Vec<Commit>) -> bool,
+    ) -> Result<()> {
         let mut command = self.git();
         command.args([
             "log",
@@ -418,10 +482,12 @@ impl Repo {
             "--no-color",
             "--no-show-signature",
             "--format=%H%x1f%P%x1f%at%x1f%an%x1f%s",
-            "--branches",
-            "--remotes",
-            "--tags",
         ]);
+        match filter {
+            // Without any revision git would insist on HEAD.
+            Some(refs) if has_head || !refs.is_empty() => command.args(refs),
+            _ => command.args(["--branches", "--remotes", "--tags"]),
+        };
         if has_head {
             command.arg("HEAD");
         }
@@ -467,7 +533,14 @@ impl Repo {
         Ok(())
     }
 
+    /// The diff for a commit or local changes. `a...b` compares, and `commit:path` blames.
     pub fn detail(&self, oid: &str) -> Result<Detail> {
+        if let Some((revision, path)) = oid.split_once(':') {
+            return self.blame(revision, path);
+        }
+        if oid.contains("...") {
+            return self.compare(oid);
+        }
         match oid {
             WORKTREE => self.worktree_detail(),
             INDEX => {
@@ -599,6 +672,22 @@ impl Repo {
     }
 }
 
+/// Runs a command with `input` on its standard input.
+fn feed(command: &mut Command, input: &[u8]) -> Result<()> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // If git stops reading early, its own error below says why.
+    let _ = child.stdin.take().context("no stdin")?.write_all(input);
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
+}
+
 /// Expands tabs and replaces characters that could move the cursor or reorder text.
 fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -725,7 +814,7 @@ mod tests {
     fn history(repo: &Repo) -> Vec<Commit> {
         let mut commits = Vec::new();
         let has_head = repo.refs().unwrap().head.is_some();
-        repo.log(has_head, |batch| {
+        repo.log(has_head, None, |batch| {
             commits.extend(batch);
             true
         })

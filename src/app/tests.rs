@@ -65,14 +65,22 @@ impl Session {
         loop {
             if let Some(operation) = self.app.terminal.take() {
                 let lock = self.app.repo.lock();
-                let mut command = self.app.repo.command(&operation);
-                let output = command.env("GIT_EDITOR", "true").output().unwrap();
+                let run = |step: &Operation| {
+                    let mut command = self.app.repo.command(step);
+                    let output = command.env("GIT_EDITOR", "true").output().unwrap();
+                    output.status.success()
+                };
+                let next = operation.next.as_deref();
+                let succeeded = run(&operation) && next.is_none_or(run);
                 drop(lock);
-                self.app.finish(operation, output.status.success());
+                self.app.finish(operation, succeeded);
                 (polled, fresh) = (false, false);
             }
             self.app.request_detail();
-            let idle = !self.app.loading && !self.app.running && !self.app.busy;
+            let idle = !self.app.loading
+                && !self.app.running
+                && !self.app.busy
+                && self.app.awaiting.is_none();
             // Commits never change, so any diff of the selected one will do.
             let shown =
                 fresh || (!self.app.local_selected() && self.app.current_detail().is_some());
@@ -492,6 +500,283 @@ fn a_branch_is_rebased_onto_another() {
         git(&work, &["log", "--format=%s"]),
         "my edit\nmine\nmain moved\nfirst"
     );
+}
+
+fn subjects(dir: &Path) -> String {
+    git(dir, &["log", "--format=%s"]).replace('\n', " ")
+}
+
+/// Selects the commit with this subject.
+fn select(s: &mut Session, subject: &str) {
+    let i = s.app.commits.iter().position(|c| c.subject == subject);
+    s.app.select(i.expect(subject));
+    s.settle();
+}
+
+#[test]
+fn changes_are_discarded_by_hunk_line_file_or_all() {
+    let mut s = Session::new();
+    let work = s.work();
+    let numbers = |a: &str, b: &str| format!("{a}\n2\n3\n4\n5\n6\n7\n8\n9\n{b}\n");
+    commit(&work, "f", &numbers("1", "10"));
+    commit(&work, "g", "kept");
+    s.press("r");
+    std::fs::write(work.join("f"), numbers("one", "ten\nmore")).unwrap();
+    std::fs::write(work.join("g"), "edited").unwrap();
+    std::fs::write(work.join("new"), "new").unwrap();
+    s.press("r");
+    s.press("g");
+    let read = |name: &str| std::fs::read_to_string(work.join(name)).unwrap();
+    let line = |s: &Session, text: &str| {
+        let lines = &s.app.loaded_detail().unwrap().lines;
+        lines.iter().position(|l| l.text == text).unwrap()
+    };
+
+    s.app.focus = Focus::Diff;
+    s.app.diff_cursor = line(&s, "one");
+    s.press("d");
+    s.press("\n");
+    assert!(read("f").starts_with("one\n"), "enter alone does nothing");
+    s.press("d");
+    s.choose("Discard this hunk");
+    assert_eq!(read("f"), numbers("1", "ten\nmore"));
+
+    s.app.diff_cursor = line(&s, "more");
+    s.press("vd");
+    s.choose("Discard the selected lines");
+    assert_eq!(read("f"), numbers("1", "ten"));
+
+    s.app.diff_cursor = line(&s, "new");
+    s.app.focus = Focus::Files;
+    s.press("d");
+    s.choose("Delete it");
+    assert!(!work.join("new").exists());
+
+    std::fs::write(work.join("new"), "new").unwrap();
+    s.press("r");
+    s.app.focus = Focus::Graph;
+    s.press("d");
+    s.choose("Discard changes in 2 files");
+    assert_eq!((read("f"), read("g")), (numbers("1", "10"), "kept".into()));
+    assert!(work.join("new").exists());
+    s.press("g");
+    s.press("d");
+    s.choose("delete 1 new files");
+    assert_eq!(s.app.status, Status::default());
+}
+
+#[test]
+fn commits_are_reworded_squashed_fixed_up_and_dropped() {
+    let mut s = Session::new();
+    let work = s.work();
+    for name in ["a", "b", "c", "d"] {
+        commit(&work, name, name);
+    }
+    s.press("r");
+    select(&mut s, "b");
+    s.press("E");
+    s.choose("Drop it");
+    s.choose("Drop it");
+    assert_eq!(subjects(&work), "d c a first");
+    assert!(!work.join("b").exists());
+
+    select(&mut s, "a");
+    s.press("E");
+    s.choose("Squash into first");
+    assert_eq!(subjects(&work), "d c first");
+    assert!(git(&work, &["log", "-1", "--format=%b", "HEAD~2"]).contains('a'));
+
+    std::fs::write(work.join("c"), "fixed").unwrap();
+    git(&work, &["add", "."]);
+    s.press("r");
+    select(&mut s, "c");
+    s.press("E");
+    s.choose("Add the staged changes");
+    assert_eq!(subjects(&work), "d c first");
+    assert_eq!(git(&work, &["show", "HEAD~1:c"]), "fixed");
+    assert_eq!(s.app.status, Status::default());
+
+    select(&mut s, "c");
+    s.press("E");
+    s.choose("Change the message");
+    assert_eq!(s.app.error, None);
+    assert_eq!(subjects(&work), "d c first");
+
+    // Commits that are already shared need a second answer.
+    s.press("P");
+    select(&mut s, "d");
+    s.press("E");
+    s.choose("Squash into c");
+    s.choose("Cancel");
+    assert_eq!(subjects(&work), "d c first");
+
+    s.press("E");
+    s.choose("Drop it");
+    s.choose("Drop it");
+    s.choose("Do it anyway");
+    assert_eq!(subjects(&work), "c first");
+
+    // A commit from elsewhere must not get lost.
+    commit(&work, "e", "e");
+    s.press("r");
+    select(&mut s, "c");
+    s.press("E");
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "late"]);
+    s.choose("Squash into first");
+    if s.app.picker.is_some() {
+        s.choose("Do it anyway");
+    }
+    assert!(s.app.error.as_ref().unwrap().contains("changed"));
+    assert_eq!(subjects(&work), "late e c first");
+}
+
+#[test]
+fn commits_are_reverted_reset_and_brought_back() {
+    let mut s = Session::new();
+    let work = s.work();
+    commit(&work, "a", "a");
+    commit(&work, "b", "b");
+    s.press("r");
+    select(&mut s, "a");
+    s.press("V");
+    assert!(!work.join("a").exists());
+    assert_eq!(s.app.commits[s.app.selected].subject, "Revert \"a\"");
+
+    select(&mut s, "first");
+    s.press("X");
+    s.choose("Lose them");
+    assert_eq!(subjects(&work), "first");
+    assert!(!work.join("b").exists());
+    s.press("Z");
+    s.choose("reset: moving to");
+    s.choose("Take the changes out");
+    assert_eq!(subjects(&work), "Revert \"a\" b a first");
+    assert!(work.join("b").exists());
+
+    select(&mut s, "b");
+    s.press("X");
+    s.choose("Keep the changes, staged");
+    assert_eq!(s.app.status.staged, 1);
+}
+
+#[test]
+fn files_have_a_history_and_a_blame() {
+    let mut s = Session::new();
+    let work = s.work();
+    commit(&work, "old", "one\ntwo\nthree\nfour\n");
+    git(&work, &["mv", "old", "new"]);
+    git(&work, &["commit", "-qm", "rename"]);
+    commit(&work, "new", "one\n2\nthree\nfour\n");
+    commit(&work, "f", "other");
+    s.press("r");
+    select(&mut s, "one 2 three four");
+    s.press("L");
+    let picker = s.app.picker.as_ref().unwrap();
+    assert_eq!(picker.items.len(), 3);
+    s.choose("one two three four");
+    assert_eq!(s.app.commits[s.app.selected].subject, "one two three four");
+    let detail = s.app.loaded_detail().unwrap();
+    assert_eq!(detail.files[s.app.current_file().unwrap()].path, "old");
+
+    select(&mut s, "one 2 three four");
+    s.press("w");
+    let detail = s.app.loaded_detail().unwrap();
+    assert_eq!(detail.lines.len(), 5);
+    assert_eq!(detail.lines[1].text, "one");
+    s.app.diff_cursor = 1;
+    s.press("\n");
+    assert_eq!(s.app.commits[s.app.selected].subject, "one two three four");
+    assert!(s.app.view.is_none());
+}
+
+#[test]
+fn branches_are_compared_filtered_and_renamed() {
+    let mut s = Session::new();
+    let work = s.work();
+    git(&work, &["checkout", "-qb", "feat"]);
+    commit(&work, "a", "a");
+    commit(&work, "b", "b");
+    git(&work, &["branch", "other", "main"]);
+    git(&work, &["checkout", "-q", "main"]);
+    commit(&work, "c", "c");
+    git(&work, &["checkout", "-q", "feat"]);
+    s.press("r");
+    select(&mut s, "b");
+    s.press("a");
+    s.choose("main");
+    let files = |s: &Session| -> Vec<String> {
+        let files = &s.app.loaded_detail().unwrap().files;
+        files.iter().map(|f| f.path.clone()).collect()
+    };
+    assert_eq!(files(&s), ["a", "b"]);
+    s.app.handle(Event::Input(Input::Key(KeyCode::Esc.into())));
+    s.settle();
+    assert_eq!(files(&s), ["b"]);
+    s.press("a");
+    s.choose("Another commit");
+    s.press("HEAD~1\n");
+    assert_eq!(files(&s), ["b"]);
+    assert!(s.app.view.is_some());
+
+    s.press("F");
+    s.choose("Only feat");
+    assert_eq!(s.app.commits.len(), 3);
+    s.press("F");
+    s.choose("main");
+    assert_eq!(s.app.commits.len(), 4);
+    git(&work, &["branch", "-qD", "main"]);
+    s.press("r");
+    assert_eq!(s.app.commits.len(), 3);
+    s.press("F");
+    s.choose("Everything");
+
+    s.app.run(Command::RenameBranch);
+    s.choose("feat");
+    s.press("ure\n");
+    assert_eq!(s.app.refs.branch.as_deref(), Some("feature"));
+}
+
+#[test]
+fn worktrees_are_added_opened_and_removed() {
+    let mut s = Session::new();
+    s.app.run(Command::Worktrees);
+    s.choose("Add a worktree");
+    s.press("side/x\n\n");
+    assert_eq!(s.app.error, None);
+    let side = s.root.path().join("work-side-x");
+    assert!(side.join("f").exists());
+    s.app.run(Command::Worktrees);
+    s.choose("work-side-x");
+    s.choose("Switch to it");
+    assert_eq!(s.app.refs.branch.as_deref(), Some("side/x"));
+    assert_eq!(s.app.commits.len(), 1);
+    s.app.run(Command::Worktrees);
+    let main = s.app.repo.worktrees().unwrap()[0]
+        .path
+        .display()
+        .to_string();
+    s.choose(&main);
+    s.choose("Switch to it");
+    assert_eq!(s.app.refs.branch.as_deref(), Some("main"));
+    s.app.run(Command::Worktrees);
+    s.choose("work-side-x");
+    s.choose("Remove");
+    s.choose("Delete its folder");
+    assert!(!side.exists());
+}
+
+#[test]
+fn web_pages_are_offered() {
+    let mut s = Session::new();
+    s.press("W");
+    assert!(s.app.notice.as_ref().unwrap().contains("web page"));
+    let url = "git@github.com:a/b.git";
+    git(&s.work(), &["remote", "set-url", "origin", url]);
+    s.press("W");
+    s.choose("Commit");
+    let head = s.app.refs.head.clone().unwrap();
+    let expected = format!("https://github.com/a/b/commit/{head}");
+    assert_eq!(s.app.open, Some(expected));
 }
 
 #[test]

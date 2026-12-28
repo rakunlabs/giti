@@ -1,0 +1,387 @@
+//! Commands that look at history in other ways, and at other worktrees.
+
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use super::{Action, App, Command, Event, Focus, Item, Landing, Picker, Prompt, Question, View};
+use crate::git::{FileCommit, INDEX, Operation, RefKind, Repo, WORKTREE};
+
+impl App {
+    /// The file under the cursor, or the only one. Otherwise asks for one and runs `command` again.
+    fn file_or_ask(&mut self, title: &str, command: Command) -> Option<usize> {
+        let count = self.loaded_detail().map_or(0, |d| d.files.len());
+        match self.current_file() {
+            Some(file) => return Some(file),
+            None if count == 0 => self.notice = Some("There is no file here".into()),
+            None if count == 1 => return Some(0),
+            None => {
+                let files = self.loaded_detail().into_iter().flat_map(|d| &d.files);
+                let options = files.enumerate();
+                let options = options.map(|(i, f)| (f.path.clone(), Action::File(command, i)));
+                let options = options.collect();
+                self.menu(title.into(), options);
+            }
+        }
+        None
+    }
+
+    pub(super) fn pick_file_history(&mut self) {
+        let title = "Show the history of";
+        let Some(file) = self.file_or_ask(title, Command::History) else {
+            return;
+        };
+        let (oid, _) = self.selected_revision();
+        let Some(path) = self.loaded_detail().map(|d| d.files[file].sources.clone()) else {
+            return;
+        };
+        // A rename that isn't committed yet has its history under the old name.
+        let path = match path.last() {
+            Some(old) if self.local_selected() => old.clone(),
+            _ => path[0].clone(),
+        };
+        self.awaiting = Some(path.clone());
+        self.notice = Some("Reading the file's history…".into());
+        let (repo, events) = (self.repo.clone(), self.events.clone());
+        std::thread::spawn(move || {
+            let history = repo.file_history(&oid, &path);
+            let _ = events.send(Event::History(path, history.map_err(|e| e.to_string())));
+        });
+    }
+
+    pub(super) fn show_history(&mut self, path: &str, history: Result<Vec<FileCommit>, String>) {
+        if self.awaiting.as_deref() != Some(path) {
+            return;
+        }
+        self.awaiting = None;
+        self.notice = None;
+        let commits = match history {
+            Ok(commits) if commits.is_empty() => {
+                self.notice = Some("No commit has this file yet".into());
+                return;
+            }
+            Ok(commits) => commits,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
+        let items = commits.into_iter().map(|c| Item {
+            label: c.subject,
+            hint: format!("{} {}", c.author, c.date),
+            action: Action::GotoFile(c.oid, c.path),
+        });
+        self.picker = Some(Picker::new(format!("History of {path}"), items.collect()));
+    }
+
+    pub(super) fn goto_file(&mut self, oid: String, path: String) {
+        self.view = None;
+        self.landing = Some(Landing::File(path));
+        self.goto(oid);
+        if self.target.is_none() {
+            self.land();
+        }
+    }
+
+    /// Shows who last changed each line of the file under the cursor.
+    pub(super) fn blame(&mut self) {
+        let Some(file) = self.file_or_ask("Show who changed", Command::Blame) else {
+            return;
+        };
+        let Some(commit) = self.commits.get(self.selected).map(|c| c.oid.clone()) else {
+            return;
+        };
+        let Some(detail) = self.loaded_detail() else {
+            return;
+        };
+        let change = &detail.files[file];
+        let (revision, old_side) = match (commit.as_str(), change.status) {
+            (_, '?') => {
+                self.notice = Some("No commit has this file yet".into());
+                return;
+            }
+            (_, 'D') if self.view.is_some() => {
+                self.notice = Some("This file was deleted".into());
+                return;
+            }
+            (WORKTREE, 'D') | (INDEX, _) => ("HEAD".to_owned(), true),
+            (WORKTREE, _) => (WORKTREE.to_owned(), false),
+            (oid, 'D') => (format!("{oid}^"), true),
+            (oid, _) => (oid.to_owned(), false),
+        };
+        let path = match change.sources.last() {
+            Some(old) if old_side => old,
+            _ => &change.sources[0],
+        };
+        let lines = detail.file_lines(file);
+        let start = self.diff_cursor.max(lines.start);
+        let mut below = detail.lines[start..lines.end.max(start)].iter();
+        let line = below.find_map(|l| if old_side { l.old } else { l.new });
+        let key = format!("{revision}:{path}");
+        self.landing = line.map(Landing::Line);
+        self.show_view(commit, key);
+    }
+
+    /// Goes to the commit that last changed the line under the cursor of a blame.
+    pub(super) fn goto_origin(&mut self) -> bool {
+        if self.focus != Focus::Diff || self.view.is_none() {
+            return false;
+        }
+        let Some(detail) = self.loaded_detail() else {
+            return false;
+        };
+        let line = detail.lines.get(self.diff_cursor);
+        let Some(origin) = line.and_then(|l| l.origin.clone()) else {
+            return false;
+        };
+        let path = detail.files[0].sources[0].clone();
+        match &origin.oid {
+            Some(oid) => self.goto_file(oid.clone(), path),
+            None => self.notice = Some("This line is not committed yet".into()),
+        }
+        true
+    }
+
+    fn show_view(&mut self, commit: String, key: String) {
+        self.view = Some(View { commit, key });
+        self.focus = Focus::Diff;
+        self.diff_anchor = None;
+    }
+
+    pub(super) fn close_view(&mut self) {
+        let path = self.view.take().and_then(|view| {
+            let (_, path) = view.key.split_once(':')?;
+            Some(path.to_owned())
+        });
+        self.landing = path.map(Landing::File);
+    }
+
+    pub(super) fn pick_comparison(&mut self) {
+        let (oid, short) = self.selected_revision();
+        let oid = match self.repo.resolve_revision(&oid) {
+            Ok(oid) => oid,
+            Err(e) => {
+                self.notice = Some(e.to_string());
+                return;
+            }
+        };
+        let refs = self.refs.all.iter().filter(|r| r.oid != oid);
+        let mut items: Vec<Item> = refs
+            .map(|r| Item {
+                label: r.name.clone(),
+                hint: r.kind.label().into(),
+                action: Action::Compare(r.oid.clone(), oid.clone()),
+            })
+            .collect();
+        let title = "Compare with a SHA, HEAD~3 or other commit";
+        items.push(Item {
+            label: "Another commit".into(),
+            hint: String::new(),
+            action: Action::Ask(Prompt::new(title, Question::Compare(oid.clone()))),
+        });
+        self.picker = Some(Picker::new(format!("Show what {short} adds to"), items));
+    }
+
+    pub(super) fn compare(&mut self, base: &str, tip: &str) {
+        if let Some(commit) = self.commits.get(self.selected).map(|c| c.oid.clone()) {
+            self.landing = None;
+            self.show_view(commit, format!("{base}...{tip}"));
+        }
+    }
+
+    /// Chooses what the graph shows. HEAD is always in it.
+    pub(super) fn pick_filter(&mut self) {
+        let branch = self.refs.branch.as_deref().unwrap_or("HEAD");
+        let mark = |on: bool| if on { "shown" } else { "" }.to_owned();
+        let shown = self.filter.clone().unwrap_or_default();
+        let mut items = vec![
+            Item {
+                label: "Everything".into(),
+                hint: mark(self.filter.is_none()),
+                action: Action::Filter(None),
+            },
+            Item {
+                label: format!("Only {branch}"),
+                hint: mark(self.filter.as_ref().is_some_and(Vec::is_empty)),
+                action: Action::Filter(Some(Vec::new())),
+            },
+        ];
+        items.extend(self.refs.all.iter().filter(|r| !r.current).map(|r| {
+            let full = r.full_name();
+            let on = shown.contains(&full);
+            let mut next = shown.clone();
+            if on {
+                next.retain(|name| *name != full);
+            } else {
+                next.push(full);
+            }
+            Item {
+                label: r.name.clone(),
+                hint: if on {
+                    mark(true)
+                } else {
+                    r.kind.label().into()
+                },
+                action: Action::Filter(Some(next)),
+            }
+        }));
+        self.picker = Some(Picker::new(
+            format!("Show with {branch} in the graph"),
+            items,
+        ));
+    }
+
+    pub(super) fn set_filter(&mut self, filter: Option<Vec<String>>) {
+        self.notice = Some(match &filter {
+            None => "Showing everything".into(),
+            Some(names) if names.is_empty() => "Showing only the current branch".into(),
+            Some(names) => format!("Showing {} more, press F to add or remove", names.len()),
+        });
+        self.filter = filter;
+        self.reload();
+    }
+
+    pub(super) fn pick_web_page(&mut self) {
+        let remotes = self.repo.remotes().unwrap_or_default();
+        let upstream = self.refs.upstream.as_ref();
+        let remote = match upstream.map(|u| &u.remote) {
+            Some(remote) if remotes.contains(remote) => Some(remote),
+            _ => remotes.iter().find(|r| *r == "origin").or(remotes.first()),
+        };
+        let Some(page) = remote.and_then(|r| self.repo.web_page(r)) else {
+            self.notice = Some("No remote with a web page was found".into());
+            return;
+        };
+        let mut options = Vec::new();
+        if let Some(commit) = self.selected_commit() {
+            options.push((
+                format!("Commit {}", commit.short()),
+                Action::Open(page.commit(&commit.oid)),
+            ));
+        }
+        let pushed = upstream.and_then(|u| u.remote_ref.strip_prefix("refs/heads/"));
+        if let Some(branch) = pushed.filter(|b| !matches!(*b, "main" | "master"))
+            && let Some(url) = page.pull_request(branch)
+        {
+            options.push((format!("New pull request from {branch}"), Action::Open(url)));
+        }
+        options.push(("Repository".into(), Action::Open(page.url)));
+        self.menu("Open in the browser".into(), options);
+    }
+
+    pub(super) fn pick_rename(&mut self) {
+        self.pick_ref("Rename branch".into(), |r| {
+            (r.kind == RefKind::Local).then(|| {
+                let title = format!("New name of {}", r.name);
+                let question = Question::BranchName(r.name.clone());
+                Action::Ask(Prompt::new(title, question).with_text(&r.name))
+            })
+        });
+    }
+
+    pub(super) fn pick_worktree(&mut self) {
+        let worktrees = match self.repo.worktrees() {
+            Ok(worktrees) => worktrees,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        let mut items: Vec<Item> = Vec::new();
+        for (i, worktree) in worktrees.iter().enumerate() {
+            let path = worktree.path.display().to_string();
+            let branch = worktree.branch.as_deref().unwrap_or("detached");
+            let mut options = vec![(
+                "Switch to it".into(),
+                Action::OpenWorktree(worktree.path.clone()),
+            )];
+            // Git never removes the main one.
+            if i > 0 {
+                let args = ["worktree", "remove", "--", &path];
+                let remove = Operation::new(&args, format!("Removed {path}"));
+                let remove = vec![("Delete its folder".into(), Action::Operate(remove))];
+                let title = format!("Remove {path}?");
+                options.push((
+                    "Remove, keep the branch".into(),
+                    Action::Menu(title, super::with_cancel(remove)),
+                ));
+            }
+            items.push(Item {
+                hint: if worktree.current {
+                    format!("{branch}, open now")
+                } else {
+                    branch.into()
+                },
+                action: if worktree.current {
+                    Action::Cancel
+                } else {
+                    Action::Menu(path.clone(), options)
+                },
+                label: path,
+            });
+        }
+        let (oid, _) = self.selected_revision();
+        let title = "Branch for the worktree, new or existing";
+        items.push(Item {
+            label: "Add a worktree".into(),
+            hint: String::new(),
+            action: Action::Ask(Prompt::new(title, Question::WorktreeBranch(oid))),
+        });
+        self.picker = Some(Picker::new("Worktrees", items));
+    }
+
+    pub(super) fn ask_worktree_path(&mut self, branch: &str, oid: String) {
+        let root = self.repo.root();
+        let name = root.file_name().unwrap_or(root.as_os_str());
+        let path = format!("../{}-{}", name.to_string_lossy(), branch.replace('/', "-"));
+        let question = Question::WorktreePath(branch.to_owned(), oid);
+        let prompt = Prompt::new(format!("Folder for {branch}"), question);
+        self.prompt = Some(prompt.with_text(&path));
+    }
+
+    pub(super) fn add_worktree(&self, branch: &str, oid: &str, path: &str) -> Operation {
+        let done = format!("Added a worktree for {branch}");
+        let mut local = self.refs.all.iter().filter(|r| r.kind == RefKind::Local);
+        if local.any(|r| r.name == branch) {
+            Operation::new(&["worktree", "add", "--", path, branch], done)
+        } else {
+            let args = [
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                branch,
+                "--",
+                path,
+                oid,
+            ];
+            Operation::new(&args, done)
+        }
+    }
+
+    /// Starts over in another worktree.
+    pub(super) fn open_worktree(&mut self, path: &Path) {
+        if self.busy || self.running {
+            self.notice = Some("Wait for the last change to finish".into());
+            return;
+        }
+        let repo = match Repo::open(path) {
+            Ok(repo) => repo,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        // Results for the old worktree carry lower numbers, so they are dropped.
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let epoch = self.epoch.load(Ordering::Relaxed) + 1;
+        let mut next = App::new(repo, self.events.clone());
+        next.generation.store(generation, Ordering::Relaxed);
+        next.epoch.store(epoch, Ordering::Relaxed);
+        next.compact = self.compact;
+        next.split = self.split;
+        next.areas = std::mem::take(&mut self.areas);
+        next.notice = Some(format!("Switched to {}", path.display()));
+        *self = next;
+        self.reload();
+    }
+}
