@@ -32,7 +32,7 @@ impl App {
             focus: self.focus,
             offset: self.offset,
             cursor: self.diff_cursor,
-            scroll: self.diff_scroll,
+            scroll: self.line_at(self.diff_scroll),
         })
     }
 

@@ -242,8 +242,8 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) if diff.contains(at) => {
                 self.focus = Focus::Diff;
-                let line = self.diff_scroll + usize::from(at.y - diff.y);
-                self.diff_cursor = line.min(self.last_line());
+                let row = self.diff_scroll + usize::from(at.y - diff.y);
+                self.diff_cursor = self.line_under(row, at.x - diff.x);
                 self.diff_anchor = None;
             }
             MouseEventKind::Down(MouseButton::Left) if files.contains(at) => {

@@ -460,6 +460,7 @@ impl App {
         next.epoch.store(epoch, Ordering::Relaxed);
         next.compact = self.compact;
         next.split = self.split;
+        next.side_by_side = self.side_by_side;
         next.areas = std::mem::take(&mut self.areas);
         next.notice = Some(format!("Switched to {}", path.display()));
         *self = next;

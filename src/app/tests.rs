@@ -883,6 +883,61 @@ fn text_is_found_in_the_diff_and_in_all_commits() {
 }
 
 #[test]
+fn everything_works_side_by_side() {
+    let mut s = Session::new();
+    let work = s.work();
+    let text = |mark: &str| -> String {
+        let line = |n| match n % 40 {
+            10..=12 => format!("{mark}{n}\n"),
+            _ => format!("{n}\n"),
+        };
+        (0..200).map(line).collect()
+    };
+    commit(&work, "g", &text("old"));
+    std::fs::write(work.join("g"), text("new")).unwrap();
+    s.press("r");
+    s.press("g");
+    s.app.areas.diff = Rect::new(0, 0, 100, 10);
+    s.app.focus = Focus::Diff;
+    s.press("|");
+    let line = |s: &Session| {
+        let line = &s.app.loaded_detail().unwrap().lines[s.app.diff_cursor];
+        line.text.clone()
+    };
+    let visible = |s: &Session| {
+        let row = s.app.row_of(s.app.diff_cursor);
+        (s.app.diff_scroll..s.app.diff_scroll + 10).contains(&row)
+    };
+    s.press("/new90\n");
+    assert!(visible(&s));
+    s.press("k");
+    assert_eq!(line(&s), "old92");
+    let top = s.app.line_at(s.app.diff_scroll);
+    s.press("|");
+    assert_eq!(s.app.diff_scroll, top);
+    s.press("|");
+    assert!(visible(&s));
+
+    // The mouse chooses a side.
+    let row = s.app.row_of(s.app.diff_cursor);
+    let (old, new) = (s.app.line_under(row, 5), s.app.line_under(row, 80));
+    let lines = &s.app.loaded_detail().unwrap().lines;
+    assert_eq!((&*lines[old].text, &*lines[new].text), ("old92", "new92"));
+
+    s.app.diff_cursor = new;
+    s.press("v");
+    s.press("s");
+    let staged = git(&work, &["diff", "--cached", "--unified=0"]);
+    assert!(staged.contains("+new92") && !staged.contains("-old"));
+    s.press("G");
+    assert!(visible(&s));
+    s.press("K");
+    assert!(visible(&s));
+    s.press("g");
+    assert_eq!((s.app.diff_cursor, s.app.diff_scroll), (0, 0));
+}
+
+#[test]
 fn commands_are_found_by_their_git_names() {
     let mut s = Session::new();
     for (name, command) in [

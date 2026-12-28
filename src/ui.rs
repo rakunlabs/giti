@@ -12,8 +12,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Areas, Focus};
-use crate::git::{Commit, DetailLine, INDEX, LineKind, Origin, Ref, RefKind};
+use crate::app::{App, Areas, DiffRow, Focus, column_widths};
+use crate::git::{Commit, Detail, DetailLine, INDEX, LineKind, Origin, Ref, RefKind};
 use crate::graph::Row;
 use crate::highlight::Token;
 use crate::words::{self, Ranges};
@@ -323,6 +323,7 @@ fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
     let inner = padded(area);
     app.areas.diff = inner;
     draw_focus(buf, area, app.focus == Focus::Diff);
+    app.arrange(inner.width);
     app.compare_words(inner.height.into());
     let detail = match app.current_detail() {
         Some(Ok(detail)) => detail,
@@ -340,35 +341,111 @@ fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
     } else {
         String::new()
     };
-    let visible = detail.lines.iter().enumerate().skip(app.diff_scroll);
-    for (y, (i, line)) in (inner.y..inner.bottom()).zip(visible) {
+    let style = DiffStyle {
+        digits,
+        picked,
+        query,
+    };
+    for y in inner.y..inner.bottom() {
+        let n = app.diff_scroll + usize::from(y - inner.y);
         let row = Rect::new(inner.x, y, inner.width, 1);
-        let tokens = app.highlights.get(&i);
-        let tokens = tokens.map_or(&[][..], Vec::as_slice);
-        let above = i.checked_sub(1).filter(|_| y > inner.y);
-        let above = above.and_then(|i| detail.lines[i].origin.as_ref());
-        let row = match &line.origin {
-            Some(origin) => draw_origin(buf, row, origin, above == Some(origin)),
-            None => row,
+        let (old, new) = match app.diff_row(n) {
+            None => break,
+            Some(DiffRow::Full(i)) => {
+                let mut code = row;
+                if let Some(origin) = &detail.lines[i].origin {
+                    let above = i.checked_sub(1).filter(|_| y > inner.y);
+                    let above = above.and_then(|i| detail.lines[i].origin.as_ref());
+                    code = draw_origin(buf, row, origin, above == Some(origin));
+                }
+                draw_diff_line(buf, app, &style, (detail, i), code, Numbers::Both);
+                style.mark_cursor(
+                    buf,
+                    app,
+                    i,
+                    Rect {
+                        width: code.x - row.x,
+                        ..row
+                    },
+                );
+                continue;
+            }
+            Some(DiffRow::Pair(old, new)) => (old, new),
         };
-        let code = draw_detail_line(buf, row, line, tokens, digits, app.diff_column);
-        let row = Rect::new(inner.x, y, inner.width, 1);
+        let (left, right) = column_widths(row.width);
+        let left = Rect { width: left, ..row };
+        let right = Rect::new(row.right() - right, y, right, 1);
+        buf.set_string(left.right(), y, "│", BORDER);
+        for (line, cell, numbers) in [(old, left, Numbers::Old), (new, right, Numbers::New)] {
+            match line {
+                Some(i) => draw_diff_line(buf, app, &style, (detail, i), cell, numbers),
+                None => buf.set_style(cell, Style::new().bg(BACKGROUND)),
+            }
+        }
+    }
+}
+
+/// What all lines of a diff have in common when they are drawn.
+struct DiffStyle {
+    /// Width of a line number.
+    digits: usize,
+    picked: Option<(usize, usize)>,
+    query: String,
+}
+
+impl DiffStyle {
+    fn mark_cursor(&self, buf: &mut Buffer, app: &App, i: usize, area: Rect) {
+        let picked = self.picked;
         if picked.is_some_and(|(first, last)| (first..=last).contains(&i)) {
-            buf.set_style(row, Style::new().bg(PICKED));
+            buf.set_style(area, Style::new().bg(PICKED));
         } else if app.focus == Focus::Diff && i == app.diff_cursor {
-            buf.set_style(row, Style::new().bg(BORDER));
+            buf.set_style(area, Style::new().bg(BORDER));
         }
-        let color = if line.kind == LineKind::Add {
-            ADDED_WORD
-        } else {
-            DELETED_WORD
-        };
-        if let Some(changed) = app.changed_words.get(&i) {
-            mark(buf, code, &line.text, changed, Style::new().bg(color));
-        }
-        let found = words::find(&line.text, &query);
-        let style = Style::new().fg(BACKGROUND).bg(YELLOW);
-        mark(buf, code, &line.text, &found, style);
+    }
+}
+
+/// The line numbers to show.
+#[derive(Clone, Copy, PartialEq)]
+enum Numbers {
+    Both,
+    Old,
+    New,
+}
+
+fn draw_diff_line(
+    buf: &mut Buffer,
+    app: &App,
+    style: &DiffStyle,
+    (detail, i): (&Detail, usize),
+    area: Rect,
+    numbers: Numbers,
+) {
+    let line = &detail.lines[i];
+    let tokens = app.highlights.get(&i);
+    let tokens = tokens.map_or(&[][..], Vec::as_slice);
+    let gutter = gutter(line, numbers, style.digits);
+    let code = draw_detail_line(buf, area, line, tokens, &gutter, app.diff_column);
+    style.mark_cursor(buf, app, i, area);
+    let color = if line.kind == LineKind::Add {
+        ADDED_WORD
+    } else {
+        DELETED_WORD
+    };
+    if let Some(changed) = app.changed_words.get(&i) {
+        mark(buf, code, &line.text, changed, Style::new().bg(color));
+    }
+    let found = words::find(&line.text, &style.query);
+    let style = Style::new().fg(BACKGROUND).bg(YELLOW);
+    mark(buf, code, &line.text, &found, style);
+}
+
+fn gutter(line: &DetailLine, numbers: Numbers, digits: usize) -> String {
+    let number = |n: Option<u32>| n.map_or(String::new(), |n| n.to_string());
+    let (old, new) = (number(line.old), number(line.new));
+    match numbers {
+        Numbers::Old => format!("{old:>digits$} "),
+        Numbers::Both if line.origin.is_none() => format!("{old:>digits$} {new:>digits$} "),
+        Numbers::New | Numbers::Both => format!("{new:>digits$} "),
     }
 }
 
@@ -413,7 +490,7 @@ fn draw_detail_line(
     row: Rect,
     line: &DetailLine,
     tokens: &[(usize, Token)],
-    digits: usize,
+    gutter: &str,
     column: usize,
 ) -> (Rect, usize) {
     let (color, background) = match line.kind {
@@ -454,16 +531,6 @@ fn draw_detail_line(
             buf.set_stringn(row.x, row.y, &line.text, width, color);
             return (row, 0);
         }
-    };
-    let number = |n: Option<u32>| n.map_or(String::new(), |n| n.to_string());
-    let gutter = if line.origin.is_some() {
-        format!("{:>digits$} ", number(line.new))
-    } else {
-        format!(
-            "{:>digits$} {:>digits$} ",
-            number(line.old),
-            number(line.new)
-        )
     };
     let (x, _) = buf.set_stringn(row.x, row.y, gutter, width, BORDER);
     let (x, _) = buf.set_stringn(x, row.y, sign, usize::from(row.right() - x), color);
@@ -688,7 +755,13 @@ fn key_hints(app: &App) -> Vec<String> {
         if view.key.contains(':') {
             add(&["enter go to commit", "/ search", ": line", "L history"]);
         } else {
-            add(&["[ ] files", "/ search", "w blame", "L history"]);
+            add(&[
+                "[ ] files",
+                "/ search",
+                "| side by side",
+                "w blame",
+                "L history",
+            ]);
         }
     } else if app.has_conflicts() {
         add(&["x resolve conflict", "s stage file"]);
@@ -715,7 +788,14 @@ fn key_hints(app: &App) -> Vec<String> {
         }
         add(&["tab focus", "S stash"]);
     } else if on_code {
-        add(&["/ search", "w blame", "L history", "[ ] files", ": line"]);
+        add(&[
+            "/ search",
+            "w blame",
+            "L history",
+            "| side by side",
+            "[ ] files",
+            ": line",
+        ]);
     } else {
         match &app.refs.upstream {
             Some(upstream) if upstream.behind > 0 => add(&["u pull"]),
@@ -812,7 +892,7 @@ fn age(seconds: i64) -> String {
 mod tests {
     use super::*;
     use crate::app::Event;
-    use crate::git::{Commit, Detail, Refs, Repo, Status};
+    use crate::git::{Refs, Repo, Status};
     use crossterm::event::{Event as Input, KeyCode, KeyEvent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1016,7 +1096,7 @@ mod tests {
             app.commits[0].oid.clone(),
             Ok(Detail::with_line(LineKind::Add, "日本語 text")),
         ));
-        for keys in ["", "\n", "?", "\n", "abc", "\nBname"] {
+        for keys in ["", "\n", "|", "?", "\n", "abc", "\nBname"] {
             press(&mut app, keys);
             for width in [1, 5, 23, 24, 30, 59, 60, 80, 100, 200] {
                 for height in [1, 7, 8, 9, 24] {
@@ -1043,6 +1123,35 @@ mod tests {
         };
         assert_eq!(marked(DELETED_WORD), "one");
         assert_eq!(marked(YELLOW), "two");
+    }
+
+    #[test]
+    fn both_versions_are_shown_side_by_side() {
+        let (mut app, _dir) = app();
+        let patch = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,2 @@\n same\n-old one\n\
+            -gone\n+new one\n";
+        app.detail = Some((app.commits[0].oid.clone(), Ok(Detail::from_patch(patch))));
+        screen(&mut app, 80, 10);
+        press(&mut app, "\n|");
+        let rows = screen(&mut app, 80, 10);
+        let row = |text: &str| rows.iter().find(|r| r.contains(text)).unwrap();
+        assert!(row("old one").contains("new one"));
+        assert_eq!(row("same").matches("same").count(), 2);
+        assert!(row("gone").contains("  3 - gone"));
+        // Without enough room it's one column again.
+        let rows = screen(&mut app, 50, 10);
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.contains("old one") && r.contains("new one"))
+        );
+        press(&mut app, "|");
+        let rows = screen(&mut app, 80, 10);
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.contains("old one") && r.contains("new one"))
+        );
     }
 
     #[test]

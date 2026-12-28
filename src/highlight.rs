@@ -159,13 +159,13 @@ impl Highlighter {
         self.detail == *detail
     }
 
-    /// Works for a moment on the lines around `top`, the first line on screen.
+    /// Works for a moment on the lines on screen and the ones around them.
     /// Returns what is new, or `None` if these lines are done.
-    pub fn advance(&mut self, top: usize) -> Option<Highlights> {
+    pub fn advance(&mut self, lines: &Range<usize>) -> Option<Highlights> {
         let started = Instant::now();
         let mut found = Highlights::new();
-        let below = top..top.saturating_add(LINES_BELOW);
-        let above = top.saturating_sub(LINES_ABOVE)..top;
+        let below = lines.start..lines.end.saturating_add(LINES_BELOW);
+        let above = lines.start.saturating_sub(LINES_ABOVE)..lines.start;
         while started.elapsed() < STEP {
             let next = self.next_line(&below).or_else(|| self.next_line(&above));
             let Some((section, n)) = next else {
@@ -229,7 +229,7 @@ mod tests {
 
     fn words(detail: &Detail, line: usize) -> Vec<(&str, Token)> {
         let mut highlighter = Highlighter::new(detail.clone());
-        while highlighter.advance(line).is_some() {}
+        while highlighter.advance(&(line..line)).is_some() {}
         let tokens = highlighter.done.remove(&line).unwrap_or_default();
         let mut start = 0;
         let spans = tokens.into_iter().map(|(end, token)| {
@@ -277,7 +277,7 @@ mod tests {
         let detail = Detail::from_patch(&(file("a.rs") + &file("b.rs")));
         let second = detail.files[1].line;
         let mut highlighter = Highlighter::new(detail);
-        while highlighter.advance(0).is_some() {}
+        while highlighter.advance(&(0..0)).is_some() {}
         let done = &highlighter.done;
         assert!(
             done.contains_key(&500),
@@ -285,11 +285,12 @@ mod tests {
         );
         assert!(!done.contains_key(&2000));
 
-        while highlighter.advance(second + LINES_ABOVE + 10).is_some() {}
+        let below = second + LINES_ABOVE + 10;
+        while highlighter.advance(&(below..below)).is_some() {}
         let done = &highlighter.done;
         assert!(done.contains_key(&(second + 300)));
         assert!(!done.contains_key(&2000), "the first file is skipped");
-        while highlighter.advance(4000).is_some() {}
+        while highlighter.advance(&(4000..4000)).is_some() {}
         assert!(highlighter.done.contains_key(&4000));
     }
 }

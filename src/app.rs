@@ -1,6 +1,7 @@
 //! Application state and how it reacts to events.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +22,7 @@ use crate::graph::{Layout, Row};
 use crate::highlight::{Highlighter, Highlights};
 use crate::words::{self, Ranges, changed_words};
 
+mod columns;
 mod edit;
 mod field;
 mod input;
@@ -28,6 +30,8 @@ mod inspect;
 mod operations;
 mod places;
 
+use columns::Columns;
+pub use columns::{DiffRow, column_widths};
 pub use field::Field;
 use places::Place;
 
@@ -69,6 +73,7 @@ pub enum Command {
     PreviousFile,
     Line,
     Zoom,
+    SideBySide,
     Stage,
     SelectLines,
     Discard,
@@ -137,6 +142,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
         "Look closer",
         &[
             (Command::Zoom, "Toggle full-screen diff", "enter"),
+            (Command::SideBySide, "Toggle side-by-side diff (split)", "|"),
             (
                 Command::Find,
                 "Find commits that changed a text (log -S)",
@@ -395,7 +401,7 @@ enum Landing {
     Line(u32),
     /// The first change with this text in a file.
     Text(String, String),
-    /// Cursor and scroll position.
+    /// Cursor and the first line on screen.
     Exact(usize, usize),
 }
 
@@ -432,11 +438,17 @@ pub struct App {
     pub highlights: Highlights,
     /// What changed inside the lines of `detail`, as far as they were on screen.
     pub changed_words: HashMap<usize, Ranges>,
+    /// The first row on screen. It has more than one line if there are two columns.
     pub diff_scroll: usize,
     pub diff_cursor: usize,
     /// The other end of the line selection, while there is one.
     pub diff_anchor: Option<usize>,
     pub diff_column: usize,
+    pub side_by_side: bool,
+    /// Whether the diff has room for two columns.
+    wide: bool,
+    /// The rows of `detail` while it is shown side by side.
+    columns: Option<Columns>,
     pub compact: bool,
     /// Height of the graph in thousandths of the space it shares with the diff.
     pub split: u16,
@@ -479,8 +491,8 @@ pub struct App {
     wake: Sender<()>,
     events: Sender<Event>,
     details: Sender<Request>,
-    /// The first line on screen when colors were last asked for.
-    colored: usize,
+    /// The lines on screen when colors were last asked for.
+    colored: Range<usize>,
 }
 
 impl App {
@@ -506,11 +518,14 @@ impl App {
             detail: None,
             highlights: Highlights::new(),
             changed_words: HashMap::new(),
-            colored: 0,
+            colored: 0..0,
             diff_scroll: 0,
             diff_cursor: 0,
             diff_anchor: None,
             diff_column: 0,
+            side_by_side: false,
+            wide: true,
+            columns: None,
             compact: true,
             split: 480,
             dragging: false,
@@ -690,9 +705,10 @@ impl App {
                     .as_ref()
                     .map_or(0, |d| d.lines.len().saturating_sub(1));
                 self.diff_cursor = self.diff_cursor.min(last);
-                self.diff_scroll = self.diff_scroll.min(self.diff_cursor);
                 self.diff_anchor = None;
                 self.detail = Some((oid, detail));
+                self.rearrange();
+                self.diff_scroll = self.diff_scroll.min(self.row_of(self.diff_cursor));
                 self.highlights.clear();
                 self.changed_words.clear();
                 self.land();
@@ -726,9 +742,10 @@ impl App {
             self.landing = None;
         }
         if self.requested.as_ref() == Some(&oid) {
-            if self.colored != self.diff_scroll {
-                self.colored = self.diff_scroll;
-                let _ = self.details.send(Request::Color(self.colored));
+            let lines = self.lines_on_screen();
+            if self.colored != lines {
+                self.colored = lines;
+                let _ = self.details.send(Request::Color(self.colored.clone()));
             }
             return;
         }
@@ -744,8 +761,9 @@ impl App {
         }
         self.requested = Some(oid.clone());
         let epoch = self.epoch.load(Ordering::Relaxed);
-        self.colored = self.diff_scroll;
-        let _ = self.details.send(Request::Load(epoch, oid, self.colored));
+        self.colored = self.lines_on_screen();
+        let load = Request::Load(epoch, oid, self.colored.clone());
+        let _ = self.details.send(load);
     }
 
     /// What the lower half shows: the selected commit, or a view of it.
@@ -769,11 +787,12 @@ impl App {
         };
         let centered = |line: usize| {
             let above = usize::from(self.areas.diff.height) / 2;
-            (line, line.saturating_sub(above))
+            (line, self.row_of(line).saturating_sub(above))
         };
+        let header = |line: usize| (line, self.row_of(line));
         let file = |path: &str| detail.files.iter().position(|f| f.sources[0] == *path);
         let found = match landing {
-            Landing::File(path) => file(path).map(|i| (detail.files[i].line, detail.files[i].line)),
+            Landing::File(path) => file(path).map(|i| header(detail.files[i].line)),
             Landing::Line(n) => {
                 let line = detail.lines.iter().position(|l| l.new == Some(*n));
                 line.map(centered)
@@ -786,11 +805,11 @@ impl App {
                     matches!(line.kind, LineKind::Add | LineKind::Delete)
                         && !words::find(&line.text, &text).is_empty()
                 });
-                line.map_or((detail.files[i].line, detail.files[i].line), centered)
+                line.map_or(header(detail.files[i].line), centered)
             }),
             Landing::Exact(cursor, scroll) => {
                 let last = detail.lines.len().saturating_sub(1);
-                Some(((*cursor).min(last), (*scroll).min(last)))
+                Some(((*cursor).min(last), self.row_of((*scroll).min(last))))
             }
         };
         self.landing = None;
@@ -802,13 +821,12 @@ impl App {
     }
 
     /// Finds what changed inside the lines on screen.
-    pub fn compare_words(&mut self, lines: usize) {
+    pub fn compare_words(&mut self, rows: usize) {
         let Some(Ok(detail)) = self.current_detail() else {
             return;
         };
-        let end = (self.diff_scroll + lines).min(detail.lines.len());
         let mut found: HashMap<usize, Ranges> = HashMap::new();
-        for i in self.diff_scroll..end {
+        for i in self.lines_in(self.diff_scroll..self.diff_scroll + rows) {
             let changed = matches!(detail.lines[i].kind, LineKind::Add | LineKind::Delete);
             if changed && !self.changed_words.contains_key(&i) && !found.contains_key(&i) {
                 found.extend(changed_words(detail, i));
@@ -1084,6 +1102,7 @@ impl App {
                 self.zoom = !self.zoom;
                 self.focus = if self.zoom { Focus::Diff } else { Focus::Graph };
             }
+            Command::SideBySide => self.toggle_columns(),
             Command::Stage => self.stage(),
             Command::SelectLines => {
                 self.focus = Focus::Diff;
@@ -1236,26 +1255,40 @@ impl App {
     }
 
     fn last_line(&self) -> usize {
-        let lines = self.loaded_detail().map_or(0, |d| d.lines.len());
-        lines.saturating_sub(1)
+        self.line_count().saturating_sub(1)
+    }
+
+    fn line_count(&self) -> usize {
+        self.loaded_detail().map_or(0, |d| d.lines.len())
     }
 
     /// Scrolls the diff and keeps the cursor inside it.
     fn scroll_diff(&mut self, delta: isize) {
-        let last = self.last_line();
+        let last = self.last_row();
         let height = usize::from(self.areas.diff.height).max(1);
         self.diff_scroll = self.diff_scroll.saturating_add_signed(delta).min(last);
         let bottom = (self.diff_scroll + height - 1).min(last);
-        self.diff_cursor = self.diff_cursor.clamp(self.diff_scroll, bottom);
+        let row = self.row_of(self.diff_cursor);
+        if !(self.diff_scroll..=bottom).contains(&row) {
+            self.diff_cursor = self.line_at(row.clamp(self.diff_scroll, bottom));
+        }
     }
 
     /// Moves the cursor and scrolls the diff to keep it in view.
     fn move_cursor(&mut self, delta: isize) {
         let height = usize::from(self.areas.diff.height).max(1);
-        let cursor = self.diff_cursor.saturating_add_signed(delta);
-        self.diff_cursor = cursor.min(self.last_line());
-        let lowest = (self.diff_cursor + 1).saturating_sub(height);
-        self.diff_scroll = self.diff_scroll.clamp(lowest, self.diff_cursor);
+        let by_row = self.columns.is_some() && self.diff_anchor.is_none();
+        self.diff_cursor = if by_row && delta.unsigned_abs() > 1 {
+            let row = self.row_of(self.diff_cursor).saturating_add_signed(delta);
+            self.line_at(row.min(self.last_row()))
+        } else {
+            // In two columns this goes down the old lines of a change, then the new ones.
+            let line = self.diff_cursor.saturating_add_signed(delta);
+            line.min(self.last_line())
+        };
+        let row = self.row_of(self.diff_cursor);
+        let lowest = (row + 1).saturating_sub(height);
+        self.diff_scroll = self.diff_scroll.clamp(lowest, row);
     }
 
     /// Selected lines of the diff, first and last.
@@ -1284,8 +1317,9 @@ impl App {
     /// Moves the cursor of the diff to a line and centers it when it was out of view.
     fn show_line(&mut self, line: usize) {
         let height = usize::from(self.areas.diff.height).max(1);
-        if line < self.diff_scroll || line >= self.diff_scroll + height {
-            self.diff_scroll = line.saturating_sub(height / 2);
+        let row = self.row_of(line);
+        if row < self.diff_scroll || row >= self.diff_scroll + height {
+            self.diff_scroll = row.saturating_sub(height / 2);
         }
         self.diff_cursor = line;
     }
@@ -1305,7 +1339,7 @@ impl App {
             Some(detail.files[i.min(last)].line)
         });
         if let Some(line) = line {
-            self.diff_scroll = line;
+            self.diff_scroll = self.row_of(line);
             self.diff_cursor = line;
             self.diff_anchor = None;
         }
@@ -1320,10 +1354,10 @@ fn with_cancel(mut options: Vec<(String, Action)>) -> Vec<(String, Action)> {
 
 /// What the thread that loads diffs should do.
 enum Request {
-    /// Loads a diff, which is shown from this line.
-    Load(u64, String, usize),
-    /// Colors the lines from here on.
-    Color(usize),
+    /// Loads a diff, which has these lines on screen.
+    Load(u64, String, Range<usize>),
+    /// Colors these lines and the ones around them.
+    Color(Range<usize>),
 }
 
 /// Loads the diffs it is asked for, one at a time, and colors the lines on screen.
@@ -1331,7 +1365,7 @@ fn spawn_details(repo: Repo, events: Sender<Event>) -> Sender<Request> {
     let (sender, requests) = mpsc::channel();
     std::thread::spawn(move || {
         let mut shown: Option<(u64, String, Highlighter)> = None;
-        let mut top = 0;
+        let mut wanted = 0..0;
         let mut working = false;
         loop {
             let first = if working {
@@ -1346,11 +1380,11 @@ fn spawn_details(repo: Repo, events: Sender<Event>) -> Sender<Request> {
             let mut load = None;
             for request in first.into_iter().chain(requests.try_iter()) {
                 match request {
-                    Request::Load(epoch, oid, line) => {
+                    Request::Load(epoch, oid, lines) => {
                         load = Some((epoch, oid));
-                        top = line;
+                        wanted = lines;
                     }
-                    Request::Color(line) => top = line,
+                    Request::Color(lines) => wanted = lines,
                 }
             }
             if let Some((epoch, oid)) = load {
@@ -1375,7 +1409,7 @@ fn spawn_details(repo: Repo, events: Sender<Event>) -> Sender<Request> {
             }
             working = false;
             if let Some((epoch, oid, highlighter)) = &mut shown
-                && let Some(colors) = highlighter.advance(top)
+                && let Some(colors) = highlighter.advance(&wanted)
             {
                 working = true;
                 let event = Event::Highlights(*epoch, oid.clone(), colors);

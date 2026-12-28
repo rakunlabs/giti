@@ -110,6 +110,7 @@ giti asks before it deletes a branch or tag, removes a remote, drops a stash, ab
 
 | Key | Does |
 |---|---|
+| `\|` | Show the old and the new version of a diff side by side, if there is room |
 | `i` | Find the commits on any branch that added or removed a text |
 | `L` | List the commits that changed a file, also under its old names |
 | `w` | Blame: show who last changed each line of a file. `enter` goes to that commit. |
