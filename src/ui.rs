@@ -185,8 +185,15 @@ fn draw_connections(buf: &mut Buffer, row: &Row, area: Rect, y: u16) {
 fn draw_commit(buf: &mut Buffer, app: &App, i: usize, line: Rect, now: i64) {
     let (commit, row) = (&app.commits[i], &app.rows[i]);
     let selected = i == app.selected;
+    let marked = app.marked.contains(&commit.oid);
+    if marked {
+        buf.set_style(line, Style::new().bg(PICKED));
+        buf.set_string(line.x + 1, line.y, "✓", PRIMARY);
+    }
     if selected {
-        buf.set_style(line, Style::new().bg(SELECTED));
+        if !marked {
+            buf.set_style(line, Style::new().bg(SELECTED));
+        }
         let focused = app.focus == Focus::Graph;
         buf.set_string(line.x, line.y, "┃", if focused { PRIMARY } else { BORDER });
     }
@@ -509,6 +516,14 @@ fn key_hints(app: &App) -> Vec<String> {
         add(&["O show diff"]);
     }
     let on_code = app.focus != Focus::Graph;
+    if !on_code && !app.marked.is_empty() {
+        let count = app.marked.len();
+        if count > 1 {
+            add(&[&format!("E combine {count} commits")]);
+        }
+        add(&["v mark", "esc unmark all"]);
+        return hints;
+    }
     if let Some(view) = &app.view {
         if view.key.contains(':') {
             add(&["enter go to commit", "/ search", ": line", "L history"]);
@@ -568,6 +583,7 @@ fn key_hints(app: &App) -> Vec<String> {
             "m merge",
             "e rebase",
             "E edit",
+            "v mark to combine",
         ]);
     }
     if app.refs.unfinished.is_some() {

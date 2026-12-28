@@ -632,6 +632,93 @@ fn commits_are_reworded_squashed_fixed_up_and_dropped() {
 }
 
 #[test]
+fn marked_commits_are_combined() {
+    let mut s = Session::new();
+    let work = s.work();
+    for name in ["a", "b", "c", "d", "e"] {
+        commit(&work, name, name);
+    }
+    s.press("r");
+    s.press("g");
+    // Each mark moves on to the parent.
+    s.press("vv");
+    assert_eq!(s.app.commits[s.app.selected].subject, "c");
+    s.press("E");
+    s.choose("Keep only the message d");
+    assert_eq!(s.app.error, None);
+    assert_eq!(subjects(&work), "d c b a first");
+    assert_eq!(git(&work, &["log", "-1", "--format=%b"]), "");
+    assert_eq!(git(&work, &["show", "HEAD:e"]), "e");
+    assert!(s.app.marked.is_empty());
+
+    // They can be apart, and marked in any order.
+    select(&mut s, "a");
+    s.press("v");
+    select(&mut s, "c");
+    s.press("v");
+    s.press("E");
+    s.choose("Edit their messages");
+    assert_eq!(subjects(&work), "d b a first");
+    let message = git(&work, &["log", "-1", "--format=%B", "HEAD~2"]);
+    assert!(message.contains('a') && message.contains('c'));
+    assert_eq!(git(&work, &["show", "HEAD~2:c"]), "c");
+
+    // The first commit of all can be one of them.
+    select(&mut s, "a");
+    s.press("vvE");
+    s.choose("Keep only the message first");
+    assert_eq!(subjects(&work), "d b first");
+
+    // Commits that are already shared need a second answer.
+    s.press("P");
+    s.press("gvvE");
+    s.choose("Keep only");
+    s.choose("Cancel");
+    assert_eq!(subjects(&work), "d b first");
+    assert_eq!(s.app.marked.len(), 2);
+    s.app.handle(Event::Input(Input::Key(KeyCode::Esc.into())));
+    assert!(s.app.marked.is_empty());
+
+    s.press("gvE");
+    assert!(s.app.picker.is_none());
+    assert!(s.app.notice.as_ref().unwrap().contains("another"));
+    std::fs::write(work.join("b"), "changed").unwrap();
+    s.press("r");
+    select(&mut s, "b");
+    s.press("vE");
+    assert!(s.app.picker.is_none());
+    assert!(s.app.notice.as_ref().unwrap().contains("stash"));
+}
+
+#[test]
+fn only_plain_commits_of_this_branch_are_marked() {
+    let mut s = Session::new();
+    let work = s.work();
+    git(&work, &["checkout", "-qb", "feat"]);
+    commit(&work, "a", "a");
+    git(&work, &["checkout", "-q", "main"]);
+    s.press("r");
+    select(&mut s, "a");
+    s.press("v");
+    assert!(s.app.notice.as_ref().unwrap().contains("current branch"));
+    git(&work, &["merge", "-q", "--no-ff", "-m", "merged", "feat"]);
+    s.press("r");
+    for subject in ["merged", "a"] {
+        select(&mut s, subject);
+        s.press("v");
+        assert!(
+            s.app
+                .notice
+                .as_ref()
+                .unwrap()
+                .to_lowercase()
+                .contains("merge")
+        );
+    }
+    assert!(s.app.marked.is_empty());
+}
+
+#[test]
 fn commits_are_reverted_reset_and_brought_back() {
     let mut s = Session::new();
     let work = s.work();
@@ -947,6 +1034,7 @@ fn commands_are_found_by_their_git_names() {
         ("diff", Command::Compare),
         ("reflog", Command::Undo),
         ("fixup", Command::Edit),
+        ("combine", Command::Mark),
         ("switch", Command::Checkout),
         ("checkout", Command::Checkout),
         ("restore", Command::Discard),

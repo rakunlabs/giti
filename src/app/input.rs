@@ -186,12 +186,18 @@ impl App {
                     self.run(Command::Zoom);
                 } else if !self.search.query.is_empty() {
                     self.search = Search::default();
+                } else if self.focus == Focus::Graph {
+                    self.marked.clear();
                 } else {
                     self.focus = Focus::Graph;
                 }
             }
             KeyCode::Backspace => self.run(Command::Back),
             KeyCode::Char('?') => self.run(Command::Palette),
+            // In the diff, the same key selects lines.
+            KeyCode::Char('v') if self.focus == Focus::Graph && !self.local_selected() => {
+                self.run(Command::Mark);
+            }
             KeyCode::Char(c) => {
                 let hint = c.to_string();
                 if let Some((command, ..)) = commands().find(|(_, _, key)| *key == hint) {

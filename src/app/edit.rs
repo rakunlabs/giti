@@ -186,9 +186,82 @@ impl App {
         self.menu(format!("Go back to before, on {branch}"), options);
     }
 
-    /// Offers the ways to change a commit that isn't the last one.
+    /// Marks the selected commit, or takes the mark off, and goes on to its parent.
+    pub(super) fn mark(&mut self) {
+        let Some(commit) = self.selected_commit() else {
+            self.notice = Some("Select a commit first".into());
+            return;
+        };
+        let oid = commit.oid.clone();
+        let parent = commit.parents.first();
+        let parent = parent.and_then(|p| self.index.get(p)).copied();
+        if let Some(i) = self.marked.iter().position(|m| *m == oid) {
+            self.marked.remove(i);
+        } else if commit.parents.len() > 1 {
+            self.notice = Some("Merge commits can't be combined".into());
+            return;
+        } else if let Err(reason) = self.newer_commits(&oid) {
+            self.notice = Some(reason);
+            return;
+        } else {
+            self.marked.push(oid);
+        }
+        if let Some(parent) = parent {
+            self.jump(parent);
+        }
+    }
+
+    /// Offers the ways to combine the marked commits.
+    fn combinations(&self) -> Result<(String, Vec<(String, Action)>), String> {
+        if let Some(name) = self.refs.unfinished {
+            return Err(format!("Continue or abort the {name} first"));
+        }
+        if self.marked.len() < 2 {
+            return Err("Mark another commit with v to combine them".into());
+        }
+        if self.status.staged + self.status.unstaged > 0 {
+            return Err("Commit or stash your changes first".into());
+        }
+        let mut oldest = (Vec::new(), "");
+        for oid in &self.marked {
+            let newer = self.newer_commits(oid)?;
+            if oldest.1.is_empty() || newer.len() > oldest.0.len() {
+                oldest = (newer, oid);
+            }
+        }
+        let (newer, oid) = oldest;
+        let into = self.commit(oid).ok_or("This commit is gone")?;
+        let (marked, others): (Vec<&Commit>, Vec<&Commit>) = newer
+            .iter()
+            .rev()
+            .partition(|c| self.marked.contains(&c.oid));
+        let count = self.marked.len();
+        let combine = |how: &str| {
+            let mut todo = vec![format!("pick {oid}")];
+            todo.extend(marked.iter().map(|c| format!("{how} {}", c.oid)));
+            todo.extend(others.iter().map(|c| format!("pick {}", c.oid)));
+            let done = format!("Combined {count} commits");
+            let base = into.parents.first().map(String::as_str);
+            self.rewriting(newer.len() + 1, rewrite(base, &todo, done))
+        };
+        let options = vec![
+            ("Edit their messages into one".into(), combine("squash")),
+            (
+                format!("Keep only the message {}", into.subject),
+                combine("fixup"),
+            ),
+        ];
+        Ok((format!("Combine {count} commits into one"), options))
+    }
+
+    /// Offers the ways to change the selected commit, or to combine the marked ones.
     pub(super) fn pick_edit(&mut self) {
-        match self.edits() {
+        let edits = if self.marked.is_empty() {
+            self.edits()
+        } else {
+            self.combinations()
+        };
+        match edits {
             Ok((title, options)) => self.menu(title, options),
             Err(reason) => self.notice = Some(reason),
         }

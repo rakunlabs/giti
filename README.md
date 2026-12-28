@@ -132,6 +132,8 @@ giti asks before it deletes a branch or tag, removes a remote, drops a stash, ab
 
 `E` on a commit of the current branch changes its message, squashes it into the one before, drops it, or adds the staged changes to it. The commits after it are replayed. This doesn't work across merges, and giti asks first if the commits are already in the upstream.
 
+To combine several commits into one, press `v` on each of them in the graph and then `E`. `v` also moves on to the parent, so `v` `v` `v` `E` combines three commits in a row. They don't have to be next to each other. You can edit their messages into one, or keep only the oldest commit's message. `esc` removes the marks.
+
 `Z` lists what recently moved the current branch, such as commits, rebases and resets, and goes back to before any of them. It can't bring back changes that were never committed.
 
 ### Conflicts

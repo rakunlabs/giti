@@ -235,6 +235,8 @@ pub struct App {
     last_error: Option<String>,
 
     pub selected: usize,
+    /// Commits to combine into one.
+    pub marked: Vec<String>,
     pub offset: usize,
     pub focus: Focus,
     pub zoom: bool,
@@ -319,6 +321,7 @@ impl App {
             message: None,
             last_error: None,
             selected: 0,
+            marked: Vec::new(),
             offset: 0,
             focus: Focus::Graph,
             zoom: false,
@@ -415,6 +418,9 @@ impl App {
         if self.follow_head {
             self.target = None;
         }
+        if operation.moves_head {
+            self.marked.clear();
+        }
         self.reload();
         if succeeded {
             self.notice = Some(operation.done);
@@ -492,8 +498,9 @@ impl App {
             Event::Loaded(g, result) if g == current => {
                 self.loading = false;
                 self.pending = None;
-                if let Err(e) = result {
-                    self.error = Some(e);
+                match result {
+                    Ok(()) => self.marked.retain(|oid| self.index.contains_key(oid)),
+                    Err(e) => self.error = Some(e),
                 }
                 if self.target.take().is_some() {
                     self.select(self.selected);
