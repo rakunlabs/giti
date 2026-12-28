@@ -23,7 +23,7 @@ To install for all users, or to choose a version:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | sudo env GITI_INSTALL_DIR=/usr/local/bin sh
-curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GITI_VERSION=0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GITI_VERSION=0.2.1 sh
 ```
 
 On Windows, download `giti-windows-x86_64.zip` from the [latest release](https://github.com/rakunlabs/giti/releases/latest) and put `giti.exe` in a folder in your `PATH`.
