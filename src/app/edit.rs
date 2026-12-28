@@ -338,6 +338,14 @@ impl App {
                 let title = format!("Drop {short} and its changes?");
                 options.push(("Drop it".into(), Action::Menu(title, options_drop)));
             }
+            // It can also stop halfway, so this doesn't say that it is done.
+            let args = ["rebase", "-i", below.unwrap_or("--root")];
+            let rebase = Operation::new(&args, "Ran rebase -i");
+            let rebase = rebase.in_terminal().moving_head();
+            options.push((
+                format!("Edit {} commits up to HEAD (rebase -i)", newer.len() + 1),
+                self.rewriting(newer.len() + 1, rebase),
+            ));
         }
         if options.is_empty() {
             return Err("Commit or stash your changes first".into());

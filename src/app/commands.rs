@@ -152,7 +152,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (Command::Reset, "Reset branch to this commit", "X"),
             (
                 Command::Edit,
-                "Edit commit: reword, squash, fixup or drop",
+                "Edit commit: reword, fixup, drop, rebase -i",
                 "E",
             ),
             (

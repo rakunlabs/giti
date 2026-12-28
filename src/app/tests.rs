@@ -69,6 +69,11 @@ impl Session {
                 let lock = self.app.repo.lock();
                 let run = |step: &Operation| {
                     let mut command = self.app.repo.command(step);
+                    // The environment must not replace the editor that a test has set.
+                    let own = command.get_envs().any(|(k, _)| k == "GIT_SEQUENCE_EDITOR");
+                    if !own {
+                        command.env_remove("GIT_SEQUENCE_EDITOR");
+                    }
                     let output = command.env("GIT_EDITOR", "true").output().unwrap();
                     output.status.success()
                 };
@@ -691,6 +696,43 @@ fn marked_commits_are_combined() {
 }
 
 #[test]
+fn commits_are_edited_in_a_list() {
+    let mut s = Session::new();
+    let work = s.work();
+    for name in ["a", "b", "c", "d"] {
+        commit(&work, name, name);
+    }
+    let editor = |script: &str| {
+        let script = format!("f() {{ {script}; }}; f");
+        git(&work, &["config", "sequence.editor", &script]);
+    };
+    s.press("r");
+
+    // The list starts with the selected commit. Here b is dropped and d goes before c.
+    editor(r#"cp "$1" seen; sed -n 3p seen > "$1"; sed -n 2p seen >> "$1""#);
+    select(&mut s, "b");
+    s.press("E");
+    s.choose("Edit 3 commits up to HEAD");
+    assert_eq!(s.app.error, None);
+    assert_eq!(subjects(&work), "c d a first");
+    let seen = std::fs::read_to_string(work.join("seen")).unwrap();
+    let picks = seen.lines().filter(|l| l.starts_with("pick "));
+    assert_eq!(picks.count(), 3);
+    std::fs::remove_file(work.join("seen")).unwrap();
+
+    // It can stop on a commit and go on later, also on the first one of all.
+    editor(r#"echo break >> "$1""#);
+    select(&mut s, "first");
+    s.press("E");
+    s.choose("Edit 4 commits up to HEAD");
+    assert_eq!(s.app.refs.unfinished, Some("rebase"));
+    s.app.run(Command::Continue);
+    s.settle();
+    assert_eq!(s.app.refs.unfinished, None);
+    assert_eq!(subjects(&work), "c d a first");
+}
+
+#[test]
 fn only_plain_commits_of_this_branch_are_marked() {
     let mut s = Session::new();
     let work = s.work();
@@ -1034,6 +1076,7 @@ fn commands_are_found_by_their_git_names() {
         ("diff", Command::Compare),
         ("reflog", Command::Undo),
         ("fixup", Command::Edit),
+        ("rebase -i", Command::Edit),
         ("combine", Command::Mark),
         ("switch", Command::Checkout),
         ("checkout", Command::Checkout),
