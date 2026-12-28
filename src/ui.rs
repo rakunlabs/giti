@@ -330,7 +330,7 @@ fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
     let visible = detail.lines.iter().enumerate().skip(app.diff_scroll);
     for (y, (i, line)) in (inner.y..inner.bottom()).zip(visible) {
         let row = Rect::new(inner.x, y, inner.width, 1);
-        let tokens = app.highlights.as_ref().and_then(|h| h.get(i));
+        let tokens = app.highlights.get(&i);
         let tokens = tokens.map_or(&[][..], Vec::as_slice);
         let above = i.checked_sub(1).filter(|_| y > inner.y);
         let above = above.and_then(|i| detail.lines[i].origin.as_ref());

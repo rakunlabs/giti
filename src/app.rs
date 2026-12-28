@@ -17,7 +17,7 @@ use crate::git::{
     Status, WORKTREE,
 };
 use crate::graph::{Layout, Row};
-use crate::highlight::{Highlights, highlight};
+use crate::highlight::{Highlighter, Highlights};
 
 mod edit;
 mod input;
@@ -337,8 +337,8 @@ pub struct App {
     pub focus: Focus,
     pub zoom: bool,
     pub detail: Option<(String, Result<Detail, String>)>,
-    /// Colors for the code in `detail`, once they are ready.
-    pub highlights: Option<Highlights>,
+    /// Colors for the code in `detail`, as far as they are ready.
+    pub highlights: Highlights,
     pub diff_scroll: usize,
     pub diff_cursor: usize,
     /// The other end of the line selection, while there is one.
@@ -382,7 +382,9 @@ pub struct App {
     running: bool,
     wake: Sender<()>,
     events: Sender<Event>,
-    details: Sender<(u64, String)>,
+    details: Sender<Request>,
+    /// The first line on screen when colors were last asked for.
+    colored: usize,
 }
 
 impl App {
@@ -404,7 +406,8 @@ impl App {
             focus: Focus::Graph,
             zoom: false,
             detail: None,
-            highlights: None,
+            highlights: Highlights::new(),
+            colored: 0,
             diff_scroll: 0,
             diff_cursor: 0,
             diff_anchor: None,
@@ -589,7 +592,7 @@ impl App {
                 self.diff_scroll = self.diff_scroll.min(self.diff_cursor);
                 self.diff_anchor = None;
                 self.detail = Some((oid, detail));
-                self.highlights = None;
+                self.highlights.clear();
                 self.land();
             }
             Event::History(path, history) => self.show_history(&path, history),
@@ -597,7 +600,7 @@ impl App {
                 if g == self.epoch.load(Ordering::Relaxed)
                     && self.detail.as_ref().is_some_and(|(shown, _)| *shown == oid) =>
             {
-                self.highlights = Some(highlights);
+                self.highlights.extend(highlights);
             }
             _ => {}
         }
@@ -614,6 +617,10 @@ impl App {
         }
         let oid = self.shown_key().unwrap_or_default().to_owned();
         if self.requested.as_ref() == Some(&oid) {
+            if self.colored != self.diff_scroll {
+                self.colored = self.diff_scroll;
+                let _ = self.details.send(Request::Color(self.colored));
+            }
             return;
         }
         // The same commit after a reload keeps its place in the diff.
@@ -625,7 +632,8 @@ impl App {
         }
         self.requested = Some(oid.clone());
         let epoch = self.epoch.load(Ordering::Relaxed);
-        let _ = self.details.send((epoch, oid));
+        self.colored = self.diff_scroll;
+        let _ = self.details.send(Request::Load(epoch, oid, self.colored));
     }
 
     /// What the lower half shows: the selected commit, or a view of it.
@@ -1087,36 +1095,70 @@ fn with_cancel(mut options: Vec<(String, Action)>) -> Vec<(String, Action)> {
     options
 }
 
-/// Loads the diffs it is asked for, one at a time, and then their colors.
-fn spawn_details(repo: Repo, events: Sender<Event>) -> Sender<(u64, String)> {
+/// What the thread that loads diffs should do.
+enum Request {
+    /// Loads a diff, which is shown from this line.
+    Load(u64, String, usize),
+    /// Colors the lines from here on.
+    Color(usize),
+}
+
+/// Loads the diffs it is asked for, one at a time, and colors the lines on screen.
+fn spawn_details(repo: Repo, events: Sender<Event>) -> Sender<Request> {
     let (sender, requests) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut next = None;
-        // Local changes are read again and again, mostly without a difference.
-        let mut last: Option<(Detail, Highlights)> = None;
-        while let Some(mut request) = next.take().or_else(|| requests.recv().ok()) {
-            // Moving quickly queues many commits, and only the last one is still wanted.
-            while let Ok(newer) = requests.try_recv() {
-                request = newer;
-            }
-            let (epoch, oid): (u64, String) = request;
-            let detail = repo.detail(&oid).map_err(|e| e.to_string());
-            let event = Event::Detail(epoch, oid.clone(), detail.clone());
-            if events.send(event).is_err() {
-                break;
-            }
-            let Ok(detail) = detail else {
-                continue;
+        let mut shown: Option<(u64, String, Highlighter)> = None;
+        let mut top = 0;
+        let mut working = false;
+        loop {
+            let first = if working {
+                None
+            } else {
+                match requests.recv() {
+                    Ok(request) => Some(request),
+                    Err(_) => break,
+                }
             };
-            if last.as_ref().is_none_or(|(old, _)| *old != detail) {
-                let colors = highlight(&detail, || {
-                    next = requests.try_recv().ok();
-                    next.is_some()
-                });
-                last = colors.map(|colors| (detail, colors));
+            // Moving quickly queues many commits, and only the last one is still wanted.
+            let mut load = None;
+            for request in first.into_iter().chain(requests.try_iter()) {
+                match request {
+                    Request::Load(epoch, oid, line) => {
+                        load = Some((epoch, oid));
+                        top = line;
+                    }
+                    Request::Color(line) => top = line,
+                }
             }
-            if let Some((_, colors)) = &last {
-                let _ = events.send(Event::Highlights(epoch, oid, colors.clone()));
+            if let Some((epoch, oid)) = load {
+                let detail = repo.detail(&oid).map_err(|e| e.to_string());
+                let event = Event::Detail(epoch, oid.clone(), detail.clone());
+                if events.send(event).is_err() {
+                    break;
+                }
+                // Local changes are read again and again, mostly without a difference.
+                let old = shown.take().map(|(.., highlighter)| highlighter);
+                shown = detail.ok().map(|detail| {
+                    let old = old.filter(|old| old.is_for(&detail));
+                    let highlighter = old.unwrap_or_else(|| Highlighter::new(detail));
+                    (epoch, oid, highlighter)
+                });
+                if let Some((epoch, oid, highlighter)) = &shown
+                    && !highlighter.done.is_empty()
+                {
+                    let colors = highlighter.done.clone();
+                    let _ = events.send(Event::Highlights(*epoch, oid.clone(), colors));
+                }
+            }
+            working = false;
+            if let Some((epoch, oid, highlighter)) = &mut shown
+                && let Some(colors) = highlighter.advance(top)
+            {
+                working = true;
+                let event = Event::Highlights(*epoch, oid.clone(), colors);
+                if events.send(event).is_err() {
+                    break;
+                }
             }
         }
     });

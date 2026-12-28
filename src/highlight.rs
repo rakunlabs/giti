@@ -1,14 +1,19 @@
 //! Colors the code in diffs.
 
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::git::{Detail, LineKind};
 
-/// The rest of a huge diff stays plain.
-const MAX_TIME: Duration = Duration::from_secs(1);
+/// How long to work before showing the result and looking for newer requests.
+const STEP: Duration = Duration::from_millis(40);
+/// Lines to color outside the screen, so that scrolling rarely shows plain ones.
+const LINES_ABOVE: usize = 200;
+const LINES_BELOW: usize = 600;
 /// Longer lines are usually generated, and slow to parse.
 const MAX_LINE: usize = 2000;
 
@@ -23,8 +28,8 @@ pub enum Token {
     Type,
 }
 
-/// For each line of a `Detail`, where its tokens end in bytes. Empty for lines without colors.
-pub type Highlights = Arc<Vec<Vec<(usize, Token)>>>;
+/// For lines of a `Detail`, where their tokens end in bytes.
+pub type Highlights = HashMap<usize, Vec<(usize, Token)>>;
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
@@ -103,47 +108,109 @@ fn token(stack: &ScopeStack) -> Token {
     found.map_or(Token::Plain, |(_, token)| *token)
 }
 
-/// Finds the tokens in a diff, or `None` if `cancelled` said to stop.
-pub fn highlight(detail: &Detail, mut cancelled: impl FnMut() -> bool) -> Option<Highlights> {
-    let started = Instant::now();
-    let mut tokens = vec![Vec::new(); detail.lines.len()];
-    for (i, file) in detail.files.iter().enumerate() {
-        let Some(syntax) = find_syntax(&file.path) else {
-            continue;
-        };
-        let mut sides = (Side::new(syntax), Side::new(syntax));
-        for n in detail.file_lines(i) {
-            if cancelled() {
-                return None;
-            }
-            let line = &detail.lines[n];
-            if line.text.len() > MAX_LINE {
-                break;
-            }
-            let parsed = match line.kind {
-                // The lines between hunks are missing, so both sides start over.
-                LineKind::Hunk => {
-                    sides = (Side::new(syntax), Side::new(syntax));
+/// Lines that can be parsed on their own: a hunk, or a file shown without hunks.
+struct Section {
+    start: usize,
+    end: usize,
+    /// The first line that isn't parsed yet.
+    next: usize,
+    /// The old and the new version, or `None` if the rest stays plain.
+    sides: Option<(Side, Side)>,
+}
+
+/// Colors a diff bit by bit, starting with the part on screen.
+pub struct Highlighter {
+    detail: Detail,
+    sections: Vec<Section>,
+    /// Everything found so far.
+    pub done: Highlights,
+}
+
+impl Highlighter {
+    pub fn new(detail: Detail) -> Self {
+        let mut sections: Vec<Section> = Vec::new();
+        for (i, file) in detail.files.iter().enumerate() {
+            let syntax = find_syntax(&file.path);
+            let lines = detail.file_lines(i);
+            for n in lines.clone() {
+                if n > lines.start && detail.lines[n].kind != LineKind::Hunk {
                     continue;
                 }
-                LineKind::Delete => sides.0.parse(&line.text),
-                LineKind::Add => sides.1.parse(&line.text),
-                LineKind::Context => sides
-                    .0
-                    .parse(&line.text)
-                    .and_then(|_| sides.1.parse(&line.text)),
-                _ => continue,
-            };
-            let Some(parsed) = parsed else {
-                break;
-            };
-            tokens[n] = parsed;
-            if started.elapsed() > MAX_TIME {
-                return Some(Arc::new(tokens));
+                if let Some(last) = sections.last_mut().filter(|_| n > lines.start) {
+                    last.end = n;
+                }
+                sections.push(Section {
+                    start: n,
+                    end: lines.end,
+                    next: n,
+                    // The lines between hunks are missing, so both sides start over.
+                    sides: syntax.map(|syntax| (Side::new(syntax), Side::new(syntax))),
+                });
             }
         }
+        Self {
+            detail,
+            sections,
+            done: Highlights::new(),
+        }
     }
-    Some(Arc::new(tokens))
+
+    pub fn is_for(&self, detail: &Detail) -> bool {
+        self.detail == *detail
+    }
+
+    /// Works for a moment on the lines around `top`, the first line on screen.
+    /// Returns what is new, or `None` if these lines are done.
+    pub fn advance(&mut self, top: usize) -> Option<Highlights> {
+        let started = Instant::now();
+        let mut found = Highlights::new();
+        let below = top..top.saturating_add(LINES_BELOW);
+        let above = top.saturating_sub(LINES_ABOVE)..top;
+        while started.elapsed() < STEP {
+            let next = self.next_line(&below).or_else(|| self.next_line(&above));
+            let Some((section, n)) = next else {
+                break;
+            };
+            if let Some(tokens) = self.parse(section, n) {
+                found.insert(n, tokens);
+            }
+        }
+        // Even lines without colors count as progress.
+        let worked = self.next_line(&below).is_some() || self.next_line(&above).is_some();
+        self.done.extend(found.clone());
+        (worked || !found.is_empty()).then_some(found)
+    }
+
+    /// The next line to parse for `wanted`, and its section. A section can only be parsed
+    /// from its start, so the line can be above.
+    fn next_line(&self, wanted: &Range<usize>) -> Option<(usize, usize)> {
+        let first = self.sections.partition_point(|s| s.end <= wanted.start);
+        let sections = self.sections.iter().enumerate().skip(first);
+        sections
+            .take_while(|(_, s)| s.start < wanted.end)
+            .find(|(_, s)| s.sides.is_some() && s.next < s.end.min(wanted.end))
+            .map(|(i, s)| (i, s.next))
+    }
+
+    fn parse(&mut self, section: usize, n: usize) -> Option<Vec<(usize, Token)>> {
+        let section = &mut self.sections[section];
+        section.next += 1;
+        let line = &self.detail.lines[n];
+        if line.text.len() > MAX_LINE {
+            return None;
+        }
+        let (old, new) = section.sides.as_mut()?;
+        let parsed = match line.kind {
+            LineKind::Delete => old.parse(&line.text),
+            LineKind::Add => new.parse(&line.text),
+            LineKind::Context => old.parse(&line.text).and_then(|_| new.parse(&line.text)),
+            _ => return None,
+        };
+        if parsed.is_none() {
+            section.sides = None;
+        }
+        parsed
+    }
 }
 
 fn find_syntax(path: &str) -> Option<&'static SyntaxReference> {
@@ -161,9 +228,11 @@ mod tests {
     use super::*;
 
     fn words(detail: &Detail, line: usize) -> Vec<(&str, Token)> {
-        let tokens = highlight(detail, || false).unwrap();
+        let mut highlighter = Highlighter::new(detail.clone());
+        while highlighter.advance(line).is_some() {}
+        let tokens = highlighter.done.remove(&line).unwrap_or_default();
         let mut start = 0;
-        let spans = tokens[line].iter().map(|&(end, token)| {
+        let spans = tokens.into_iter().map(|(end, token)| {
             let word = detail.lines[line].text[start..end].trim();
             start = end;
             (word, token)
@@ -192,8 +261,35 @@ mod tests {
     }
 
     #[test]
-    fn highlighting_can_be_cancelled() {
-        let patch = "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1 +1 @@\n+let x\n";
-        assert!(highlight(&Detail::from_patch(patch), || true).is_none());
+    fn only_lines_near_the_screen_are_colored() {
+        let long = format!("+let x = \"{}\";\n", "a".repeat(MAX_LINE));
+        let body = [
+            &*"+let x = 1;\n".repeat(20),
+            &long,
+            &"+let x = 1;\n".repeat(5000),
+        ]
+        .concat();
+        let file = |name: &str| {
+            format!(
+                "diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -0,0 +1 @@\n{body}"
+            )
+        };
+        let detail = Detail::from_patch(&(file("a.rs") + &file("b.rs")));
+        let second = detail.files[1].line;
+        let mut highlighter = Highlighter::new(detail);
+        while highlighter.advance(0).is_some() {}
+        let done = &highlighter.done;
+        assert!(
+            done.contains_key(&500),
+            "a long line doesn't end the colors"
+        );
+        assert!(!done.contains_key(&2000));
+
+        while highlighter.advance(second + LINES_ABOVE + 10).is_some() {}
+        let done = &highlighter.done;
+        assert!(done.contains_key(&(second + 300)));
+        assert!(!done.contains_key(&2000), "the first file is skipped");
+        while highlighter.advance(4000).is_some() {}
+        assert!(highlighter.done.contains_key(&4000));
     }
 }

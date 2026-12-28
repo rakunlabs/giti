@@ -21,6 +21,10 @@ unicode-width = "0.2"
 proptest = "1"
 tempfile = "3"
 
+# Highlighting is far too slow without this.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 strip = true
