@@ -23,7 +23,7 @@ To install for all users, or to choose a version:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | sudo env GITI_INSTALL_DIR=/usr/local/bin sh
-curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GITI_VERSION=0.3.0 sh
+curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GITI_VERSION=0.3.1 sh
 ```
 
 To update later, run:
