@@ -600,7 +600,7 @@ fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) -> Option<(u16, u16)> {
 fn key_hints(app: &App) -> String {
     if let Some(view) = &app.view {
         return if view.key.contains(':') {
-            "enter go to commit  L file history  esc back ".into()
+            "enter go to commit  : go to line  L file history  esc back ".into()
         } else {
             "[ ] files  esc back ".into()
         };

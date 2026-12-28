@@ -82,9 +82,49 @@ impl App {
         }
     }
 
+    pub(super) fn ask_line(&mut self) {
+        let Some(file) = self.file_or_ask("Go to a line in", Command::Line) else {
+            return;
+        };
+        if let Some(detail) = self.loaded_detail() {
+            let title = format!("Go to line in {}", detail.files[file].path);
+            self.prompt = Some(Prompt::new(title, Question::Line));
+        }
+    }
+
+    pub(super) fn goto_line(&mut self, text: &str) {
+        let Ok(number) = text.parse::<u32>() else {
+            self.notice = Some(format!("{text} is not a line number"));
+            return;
+        };
+        let file = self.current_file().unwrap_or(0);
+        let Some(detail) = self.loaded_detail().filter(|d| file < d.files.len()) else {
+            return;
+        };
+        let deleted = detail.files[file].status == 'D';
+        let mut numbered = detail.file_lines(file).filter_map(|i| {
+            let line = &detail.lines[i];
+            Some((i, if deleted { line.old } else { line.new }?))
+        });
+        let found = if self.view.as_ref().is_some_and(|v| v.key.contains(':')) {
+            // A blame has every line, so a number past the end means the last one.
+            numbered.take_while(|(_, n)| *n <= number.max(1)).last()
+        } else {
+            numbered.find(|(_, n)| *n == number)
+        };
+        let Some((line, _)) = found else {
+            let notice = format!("Line {number} is not in this diff, press w for the whole file");
+            self.notice = Some(notice);
+            return;
+        };
+        self.focus = Focus::Diff;
+        self.diff_cursor = line;
+        self.diff_scroll = line.saturating_sub(usize::from(self.areas.diff.height) / 2);
+    }
+
     /// Shows who last changed each line of the file under the cursor.
     pub(super) fn blame(&mut self) {
-        let Some(file) = self.file_or_ask("Show who changed", Command::Blame) else {
+        let Some(file) = self.file_or_ask("Blame", Command::Blame) else {
             return;
         };
         let Some(commit) = self.commits.get(self.selected).map(|c| c.oid.clone()) else {

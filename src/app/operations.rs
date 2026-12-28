@@ -74,6 +74,10 @@ impl App {
                 let args = ["remote", "rename", "--", &name, text];
                 Operation::new(&args, format!("Renamed {name} to {text}"))
             }
+            Question::Line => {
+                self.goto_line(text);
+                return;
+            }
             Question::BranchName(name) => {
                 let args = ["branch", "-m", "--", &name, text];
                 Operation::new(&args, format!("Renamed {name} to {text}"))

@@ -766,6 +766,61 @@ fn worktrees_are_added_opened_and_removed() {
 }
 
 #[test]
+fn lines_are_found_by_number() {
+    let mut s = Session::new();
+    let work = s.work();
+    let mut lines: Vec<String> = (1..=50).map(|n| n.to_string()).collect();
+    commit(&work, "g", &lines.join("\n"));
+    lines[29] = "thirty".into();
+    commit(&work, "g", &lines.join("\n"));
+    s.press("r");
+    s.press("g");
+    let at = |s: &Session| {
+        let line = &s.app.loaded_detail().unwrap().lines[s.app.diff_cursor];
+        line.text.clone()
+    };
+    s.press(":30\n");
+    assert_eq!(at(&s), "thirty");
+    assert_eq!(s.app.focus, Focus::Diff);
+    s.press(":5\n");
+    assert_eq!(at(&s), "thirty");
+    assert!(s.app.notice.as_ref().unwrap().contains("not in this diff"));
+
+    s.press("w");
+    assert_eq!(at(&s), "thirty");
+    s.press(":5\n");
+    assert_eq!(at(&s), "5");
+    s.press(":999\n");
+    assert_eq!(at(&s), "50");
+    s.press(":x\n");
+    assert_eq!(at(&s), "50");
+}
+
+#[test]
+fn commands_are_found_by_their_git_names() {
+    let mut s = Session::new();
+    for (name, command) in [
+        ("blame", Command::Blame),
+        ("log", Command::History),
+        ("diff", Command::Compare),
+        ("reflog", Command::Undo),
+        ("fixup", Command::Edit),
+        ("switch", Command::Checkout),
+        ("checkout", Command::Checkout),
+        ("restore", Command::Discard),
+    ] {
+        s.app.run(Command::Palette);
+        s.press(name);
+        let picker = s.app.picker.as_ref().unwrap();
+        let mut shown = picker.shown.iter().map(|&i| &picker.items[i].action);
+        assert!(
+            shown.any(|a| matches!(a, Action::Run(c) if *c == command)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn web_pages_are_offered() {
     let mut s = Session::new();
     s.press("W");

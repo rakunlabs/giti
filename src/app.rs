@@ -57,6 +57,7 @@ pub enum Command {
     Child,
     NextFile,
     PreviousFile,
+    Line,
     Zoom,
     Stage,
     SelectLines,
@@ -109,6 +110,7 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Child, "Go to child commit", "c"),
     (Command::NextFile, "Next file in diff", "]"),
     (Command::PreviousFile, "Previous file in diff", "["),
+    (Command::Line, "Go to line in file", ":"),
     (Command::Zoom, "Toggle full-screen diff", "enter"),
     (Command::Stage, "Stage or unstage", "s"),
     (
@@ -116,10 +118,10 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
         "Select lines to stage or discard",
         "v",
     ),
-    (Command::Discard, "Discard changes", "d"),
+    (Command::Discard, "Discard changes (restore)", "d"),
     (Command::Commit, "Commit staged changes", "C"),
     (Command::Amend, "Amend last commit", "A"),
-    (Command::Checkout, "Check out branch or tag", "o"),
+    (Command::Checkout, "Check out branch or tag (switch)", "o"),
     (Command::NewBranch, "Create branch here", "B"),
     (Command::Delete, "Delete branch or tag", "D"),
     (Command::Tag, "Create tag here", "T"),
@@ -130,8 +132,12 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::CherryPick, "Cherry-pick this commit", ""),
     (Command::Revert, "Revert this commit", "V"),
     (Command::Reset, "Reset branch to this commit", "X"),
-    (Command::Edit, "Reword, squash, fix up or drop commit", "E"),
-    (Command::Undo, "Undo what changed this branch", "Z"),
+    (
+        Command::Edit,
+        "Edit commit: reword, squash, fixup or drop",
+        "E",
+    ),
+    (Command::Undo, "Undo what changed this branch (reflog)", "Z"),
     (Command::Continue, "Continue merge or rebase", ""),
     (Command::Abort, "Abort merge or rebase", ""),
     (Command::Stash, "Stash all changes", "S"),
@@ -141,9 +147,13 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Push, "Push", "P"),
     (Command::Remotes, "Show or change remotes", "R"),
     (Command::Upstream, "Show or change upstream", "t"),
-    (Command::History, "Show file history", "L"),
-    (Command::Blame, "Show who changed each line", "w"),
-    (Command::Compare, "Compare with branch or commit", "a"),
+    (Command::History, "Show file history (log)", "L"),
+    (Command::Blame, "Blame: show who changed each line", "w"),
+    (
+        Command::Compare,
+        "Compare with branch or commit (diff)",
+        "a",
+    ),
     (Command::Filter, "Filter branches in the graph", "F"),
     (Command::Browse, "Open in the browser", "W"),
     (Command::RenameBranch, "Rename branch", ""),
@@ -196,6 +206,8 @@ pub enum Question {
     RemotePushUrl(String),
     /// New name of this remote.
     RemoteName(String),
+    /// Number of a line in the file under the cursor.
+    Line,
     /// New name of this branch.
     BranchName(String),
     /// Commit to compare this one with.
@@ -866,6 +878,7 @@ impl App {
             }
             Command::NextFile => self.step_file(1),
             Command::PreviousFile => self.step_file(-1),
+            Command::Line => self.ask_line(),
             Command::Zoom => {
                 self.zoom = !self.zoom;
                 self.focus = if self.zoom { Focus::Diff } else { Focus::Graph };

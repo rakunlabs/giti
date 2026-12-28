@@ -56,6 +56,7 @@ Press `ctrl+p` for a searchable list of every command.
 | `enter` | Show the diff in full screen |
 | `J` `K` `space` | Scroll the diff from the graph |
 | `[` `]` | Previous or next file |
+| `:` | Go to a line number in the file, in a diff or a blame |
 | `/` `n` `N` | Search messages, authors and SHAs |
 | `b` | Go to a branch or tag |
 | `H` `p` `c` | Go to HEAD, the parent or the child |
@@ -108,7 +109,7 @@ giti asks before it deletes a branch or tag, removes a remote, drops a stash, ab
 | Key | Does |
 |---|---|
 | `L` | List the commits that changed a file, also under its old names |
-| `w` | Show who last changed each line of a file. `enter` goes to that commit. |
+| `w` | Blame: show who last changed each line of a file. `enter` goes to that commit. |
 | `a` | Show what the selected commit adds to a branch, tag or other commit, like a pull request does |
 | `W` | Open the commit, the repository or a new pull request in the browser |
 
@@ -140,10 +141,12 @@ If you prefer your editor, fix the file there and stage it with `s`. Then press 
 ## Develop
 
 ```sh
-cargo run -- ~/project
-cargo test
-cargo clippy --all-targets
+make run REPO=~/project # try it on a repository
+make build              # build target/debug/giti
+make check              # formatting, clippy and tests
 ```
+
+`make` lists the other targets.
 
 To release, set the version in `Cargo.toml`, commit it with `Cargo.lock`, and push a matching tag such as `v0.1.0`. GitHub Actions builds the binaries and publishes the release.
 
