@@ -12,17 +12,24 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::layout::Rect;
 
+use crate::git::LineKind;
 use crate::git::{
     Change, Commit, Detail, FileCommit, INDEX, Operation, Ref, RefKind, Refs, Repo, Resolution,
     Status, WORKTREE,
 };
 use crate::graph::{Layout, Row};
 use crate::highlight::{Highlighter, Highlights};
+use crate::words::{self, Ranges, changed_words};
 
 mod edit;
+mod field;
 mod input;
 mod inspect;
 mod operations;
+mod places;
+
+pub use field::Field;
+use places::Place;
 
 const POLL: Duration = Duration::from_secs(2);
 
@@ -36,7 +43,8 @@ pub enum Event {
     Loaded(u64, Result<(), String>),
     Detail(u64, String, Result<Detail, String>),
     Highlights(u64, String, Highlights),
-    History(String, Result<Vec<FileCommit>, String>),
+    /// Commits for the question in `App::awaiting`.
+    Found(Lookup, Result<Vec<FileCommit>, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +59,8 @@ pub enum Command {
     Search,
     NextMatch,
     PreviousMatch,
+    Back,
+    Forward,
     Refs,
     Head,
     Parent,
@@ -86,6 +96,7 @@ pub enum Command {
     Push,
     Remotes,
     Upstream,
+    Find,
     History,
     Blame,
     Compare,
@@ -96,73 +107,124 @@ pub enum Command {
     Compact,
     Copy,
     Reload,
+    LastError,
     Palette,
     Quit,
 }
 
-pub const COMMANDS: &[(Command, &str, &str)] = &[
-    (Command::Search, "Search commits", "/"),
-    (Command::NextMatch, "Next match", "n"),
-    (Command::PreviousMatch, "Previous match", "N"),
-    (Command::Refs, "Go to branch or tag", "b"),
-    (Command::Head, "Go to HEAD", "H"),
-    (Command::Parent, "Go to parent commit", "p"),
-    (Command::Child, "Go to child commit", "c"),
-    (Command::NextFile, "Next file in diff", "]"),
-    (Command::PreviousFile, "Previous file in diff", "["),
-    (Command::Line, "Go to line in file", ":"),
-    (Command::Zoom, "Toggle full-screen diff", "enter"),
-    (Command::Stage, "Stage or unstage", "s"),
+type Entry = (Command, &'static str, &'static str);
+
+/// Every command with its key, in the groups of the command list.
+const GROUPS: &[(&str, &[Entry])] = &[
     (
-        Command::SelectLines,
-        "Select lines to stage or discard",
-        "v",
+        "Move around",
+        &[
+            (Command::Search, "Search commits or the open diff", "/"),
+            (Command::NextMatch, "Next match", "n"),
+            (Command::PreviousMatch, "Previous match", "N"),
+            (Command::Back, "Go back to where you were", "<"),
+            (Command::Forward, "Go forward again", ">"),
+            (Command::Refs, "Go to branch or tag", "b"),
+            (Command::Head, "Go to HEAD", "H"),
+            (Command::Parent, "Go to parent commit", "p"),
+            (Command::Child, "Go to child commit", "c"),
+            (Command::NextFile, "Next file in diff", "]"),
+            (Command::PreviousFile, "Previous file in diff", "["),
+            (Command::Line, "Go to line in file", ":"),
+        ],
     ),
-    (Command::Discard, "Discard changes (restore)", "d"),
-    (Command::Commit, "Commit staged changes", "C"),
-    (Command::Amend, "Amend last commit", "A"),
-    (Command::Checkout, "Check out branch or tag (switch)", "o"),
-    (Command::NewBranch, "Create branch here", "B"),
-    (Command::Delete, "Delete branch or tag", "D"),
-    (Command::Tag, "Create tag here", "T"),
-    (Command::PushTag, "Push tag", ""),
-    (Command::Resolve, "Resolve conflict", "x"),
-    (Command::Merge, "Merge into current branch", "m"),
-    (Command::Rebase, "Rebase current branch", "e"),
-    (Command::CherryPick, "Cherry-pick this commit", ""),
-    (Command::Revert, "Revert this commit", "V"),
-    (Command::Reset, "Reset branch to this commit", "X"),
     (
-        Command::Edit,
-        "Edit commit: reword, squash, fixup or drop",
-        "E",
+        "Look closer",
+        &[
+            (Command::Zoom, "Toggle full-screen diff", "enter"),
+            (
+                Command::Find,
+                "Find commits that changed a text (log -S)",
+                "i",
+            ),
+            (Command::History, "Show file history (log)", "L"),
+            (Command::Blame, "Blame: show who changed each line", "w"),
+            (
+                Command::Compare,
+                "Compare with branch or commit (diff)",
+                "a",
+            ),
+            (Command::Filter, "Filter branches in the graph", "F"),
+            (Command::Browse, "Open in the browser", "W"),
+            (Command::Copy, "Copy commit SHA", "y"),
+        ],
     ),
-    (Command::Undo, "Undo what changed this branch (reflog)", "Z"),
-    (Command::Continue, "Continue merge or rebase", ""),
-    (Command::Abort, "Abort merge or rebase", ""),
-    (Command::Stash, "Stash all changes", "S"),
-    (Command::Stashes, "Show stashes", "U"),
-    (Command::Fetch, "Fetch all remotes", "f"),
-    (Command::Pull, "Pull", "u"),
-    (Command::Push, "Push", "P"),
-    (Command::Remotes, "Show or change remotes", "R"),
-    (Command::Upstream, "Show or change upstream", "t"),
-    (Command::History, "Show file history (log)", "L"),
-    (Command::Blame, "Blame: show who changed each line", "w"),
     (
-        Command::Compare,
-        "Compare with branch or commit (diff)",
-        "a",
+        "Changes",
+        &[
+            (Command::Stage, "Stage or unstage", "s"),
+            (
+                Command::SelectLines,
+                "Select lines to stage or discard",
+                "v",
+            ),
+            (Command::Discard, "Discard changes (restore)", "d"),
+            (Command::Commit, "Commit staged changes", "C"),
+            (Command::Amend, "Amend last commit", "A"),
+            (Command::Stash, "Stash all changes", "S"),
+            (Command::Stashes, "Show stashes", "U"),
+            (Command::Resolve, "Resolve conflict", "x"),
+            (Command::Continue, "Continue merge or rebase", ""),
+            (Command::Abort, "Abort merge or rebase", ""),
+        ],
     ),
-    (Command::Filter, "Filter branches in the graph", "F"),
-    (Command::Browse, "Open in the browser", "W"),
-    (Command::RenameBranch, "Rename branch", ""),
-    (Command::Worktrees, "Show or change worktrees", ""),
-    (Command::Compact, "Toggle lines between commits", "z"),
-    (Command::Copy, "Copy commit SHA", "y"),
-    (Command::Reload, "Reload repository", "r"),
-    (Command::Quit, "Quit", "q"),
+    (
+        "Branches and tags",
+        &[
+            (Command::Checkout, "Check out branch or tag (switch)", "o"),
+            (Command::NewBranch, "Create branch here", "B"),
+            (Command::RenameBranch, "Rename branch", ""),
+            (Command::Tag, "Create tag here", "T"),
+            (Command::Delete, "Delete branch or tag", "D"),
+            (Command::Merge, "Merge into current branch", "m"),
+            (Command::Rebase, "Rebase current branch", "e"),
+            (Command::Worktrees, "Show or change worktrees", ""),
+        ],
+    ),
+    (
+        "Selected commit",
+        &[
+            (Command::CherryPick, "Cherry-pick this commit", ""),
+            (Command::Revert, "Revert this commit", "V"),
+            (Command::Reset, "Reset branch to this commit", "X"),
+            (
+                Command::Edit,
+                "Edit commit: reword, squash, fixup or drop",
+                "E",
+            ),
+            (Command::Undo, "Undo what changed this branch (reflog)", "Z"),
+        ],
+    ),
+    (
+        "Remotes",
+        &[
+            (Command::Fetch, "Fetch all remotes", "f"),
+            (Command::Pull, "Pull", "u"),
+            (Command::Push, "Push", "P"),
+            (Command::PushTag, "Push tag", ""),
+            (Command::Remotes, "Show or change remotes", "R"),
+            (Command::Upstream, "Show or change upstream", "t"),
+        ],
+    ),
+    (
+        "giti",
+        &[
+            (Command::LastError, "Show the last error", "!"),
+            (Command::Compact, "Toggle lines between commits", "z"),
+            (Command::Reload, "Reload repository", "r"),
+            (Command::Quit, "Quit", "q"),
+        ],
+    ),
 ];
+
+fn commands() -> impl Iterator<Item = &'static Entry> {
+    GROUPS.iter().flat_map(|(_, commands)| *commands)
+}
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -174,6 +236,8 @@ pub enum Action {
     Ask(Prompt),
     /// Goes to a commit and then to this file in its diff.
     GotoFile(String, String),
+    /// Goes to where this commit changed a text: commit, file and text.
+    GotoText(String, String, String),
     /// Runs a command on the file with this position in the diff.
     File(Command, usize),
     /// Throws changes away, and with `true` also deletes new files.
@@ -208,6 +272,8 @@ pub enum Question {
     RemoteName(String),
     /// Number of a line in the file under the cursor.
     Line,
+    /// Text to find in the changes of all commits.
+    Find,
     /// New name of this branch.
     BranchName(String),
     /// Commit to compare this one with.
@@ -222,7 +288,7 @@ pub enum Question {
 #[derive(Clone, Debug)]
 pub struct Prompt {
     pub title: String,
-    pub text: String,
+    pub text: Field,
     pub question: Question,
 }
 
@@ -230,13 +296,13 @@ impl Prompt {
     fn new(title: impl Into<String>, question: Question) -> Self {
         Self {
             title: title.into(),
-            text: String::new(),
+            text: Field::default(),
             question,
         }
     }
 
     fn with_text(mut self, text: &str) -> Self {
-        self.text = text.to_owned();
+        self.text = text.into();
         self
     }
 
@@ -256,20 +322,23 @@ pub struct Item {
 
 pub struct Picker {
     pub title: String,
-    pub query: String,
+    pub query: Field,
     pub items: Vec<Item>,
     pub shown: Vec<usize>,
     pub selected: usize,
+    /// Headings, and the item that each one is above.
+    pub headings: Vec<(usize, &'static str)>,
 }
 
 impl Picker {
     fn new(title: impl Into<String>, items: Vec<Item>) -> Self {
         Self {
             title: title.into(),
-            query: String::new(),
+            query: Field::default(),
             shown: (0..items.len()).collect(),
             items,
             selected: 0,
+            headings: Vec::new(),
         }
     }
 
@@ -291,9 +360,25 @@ impl Picker {
 
 #[derive(Default)]
 pub struct Search {
-    pub query: String,
+    pub query: Field,
     pub typing: bool,
+    /// Searches the lines of the diff instead of the commits.
+    pub in_diff: bool,
     pub matches: Vec<usize>,
+}
+
+/// Something to look up in the history in the background.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lookup {
+    File(String),
+    Text(String),
+}
+
+/// Text in a window of its own.
+pub struct Message {
+    pub title: String,
+    pub text: String,
+    pub scroll: usize,
 }
 
 /// Something other than its own diff to show for a commit.
@@ -308,6 +393,10 @@ pub struct View {
 enum Landing {
     File(String),
     Line(u32),
+    /// The first change with this text in a file.
+    Text(String, String),
+    /// Cursor and scroll position.
+    Exact(usize, usize),
 }
 
 /// Where things were last drawn, for paging and the mouse.
@@ -331,6 +420,8 @@ pub struct App {
     pub loading: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
+    pub message: Option<Message>,
+    last_error: Option<String>,
 
     pub selected: usize,
     pub offset: usize,
@@ -339,6 +430,8 @@ pub struct App {
     pub detail: Option<(String, Result<Detail, String>)>,
     /// Colors for the code in `detail`, as far as they are ready.
     pub highlights: Highlights,
+    /// What changed inside the lines of `detail`, as far as they were on screen.
+    pub changed_words: HashMap<usize, Ranges>,
     pub diff_scroll: usize,
     pub diff_cursor: usize,
     /// The other end of the line selection, while there is one.
@@ -362,9 +455,12 @@ pub struct App {
     pub terminal: Option<Operation>,
     pub quit: bool,
 
-    landing: Option<Landing>,
-    /// The file whose history is on its way.
-    awaiting: Option<String>,
+    /// What has to be on screen first, and where to go in it.
+    landing: Option<(String, Landing)>,
+    awaiting: Option<Lookup>,
+    /// Where the user was before the last jumps.
+    pub back: Vec<Place>,
+    ahead: Vec<Place>,
     layout: Layout,
     index: HashMap<String, usize>,
     /// Select this commit once it has loaded.
@@ -401,12 +497,15 @@ impl App {
             loading: false,
             error: None,
             notice: None,
+            message: None,
+            last_error: None,
             selected: 0,
             offset: 0,
             focus: Focus::Graph,
             zoom: false,
             detail: None,
             highlights: Highlights::new(),
+            changed_words: HashMap::new(),
             colored: 0,
             diff_scroll: 0,
             diff_cursor: 0,
@@ -425,6 +524,8 @@ impl App {
             filter: None,
             landing: None,
             awaiting: None,
+            back: Vec::new(),
+            ahead: Vec::new(),
             terminal: None,
             quit: false,
             layout: Layout::default(),
@@ -593,9 +694,13 @@ impl App {
                 self.diff_anchor = None;
                 self.detail = Some((oid, detail));
                 self.highlights.clear();
+                self.changed_words.clear();
                 self.land();
+                if self.search.in_diff {
+                    self.search.matches = self.find_matches();
+                }
             }
-            Event::History(path, history) => self.show_history(&path, history),
+            Event::Found(lookup, commits) => self.show_found(lookup, commits),
             Event::Highlights(g, oid, highlights)
                 if g == self.epoch.load(Ordering::Relaxed)
                     && self.detail.as_ref().is_some_and(|(shown, _)| *shown == oid) =>
@@ -616,6 +721,10 @@ impl App {
             self.view = None;
         }
         let oid = self.shown_key().unwrap_or_default().to_owned();
+        let elsewhere = self.landing.as_ref().is_some_and(|(key, _)| *key != oid);
+        if elsewhere && self.target.is_none() && !self.loading {
+            self.landing = None;
+        }
         if self.requested.as_ref() == Some(&oid) {
             if self.colored != self.diff_scroll {
                 self.colored = self.diff_scroll;
@@ -629,6 +738,9 @@ impl App {
             self.diff_cursor = 0;
             self.diff_anchor = None;
             self.diff_column = 0;
+            if self.search.in_diff {
+                self.search.matches.clear();
+            }
         }
         self.requested = Some(oid.clone());
         let epoch = self.epoch.load(Ordering::Relaxed);
@@ -648,22 +760,61 @@ impl App {
         let Some(Ok(detail)) = self.current_detail() else {
             return;
         };
-        let line = match &self.landing {
-            None => return,
-            Some(Landing::File(path)) => {
-                let mut files = detail.files.iter();
-                files.find(|f| f.sources[0] == *path).map(|f| f.line)
-            }
-            Some(Landing::Line(n)) => detail.lines.iter().position(|l| l.new == Some(*n)),
+        let Some((_, landing)) = self
+            .landing
+            .as_ref()
+            .filter(|(key, _)| Some(key.as_str()) == self.shown_key())
+        else {
+            return;
         };
-        let centered = matches!(self.landing, Some(Landing::Line(_)));
-        self.landing = None;
-        if let Some(line) = line {
+        let centered = |line: usize| {
             let above = usize::from(self.areas.diff.height) / 2;
-            self.diff_cursor = line;
-            self.diff_scroll = line.saturating_sub(if centered { above } else { 0 });
+            (line, line.saturating_sub(above))
+        };
+        let file = |path: &str| detail.files.iter().position(|f| f.sources[0] == *path);
+        let found = match landing {
+            Landing::File(path) => file(path).map(|i| (detail.files[i].line, detail.files[i].line)),
+            Landing::Line(n) => {
+                let line = detail.lines.iter().position(|l| l.new == Some(*n));
+                line.map(centered)
+            }
+            Landing::Text(path, text) => file(path).map(|i| {
+                let text = text.to_lowercase();
+                let mut lines = detail.file_lines(i);
+                let line = lines.find(|n| {
+                    let line = &detail.lines[*n];
+                    matches!(line.kind, LineKind::Add | LineKind::Delete)
+                        && !words::find(&line.text, &text).is_empty()
+                });
+                line.map_or((detail.files[i].line, detail.files[i].line), centered)
+            }),
+            Landing::Exact(cursor, scroll) => {
+                let last = detail.lines.len().saturating_sub(1);
+                Some(((*cursor).min(last), (*scroll).min(last)))
+            }
+        };
+        self.landing = None;
+        if let Some((cursor, scroll)) = found {
+            self.diff_cursor = cursor;
+            self.diff_scroll = scroll;
             self.diff_anchor = None;
         }
+    }
+
+    /// Finds what changed inside the lines on screen.
+    pub fn compare_words(&mut self, lines: usize) {
+        let Some(Ok(detail)) = self.current_detail() else {
+            return;
+        };
+        let end = (self.diff_scroll + lines).min(detail.lines.len());
+        let mut found: HashMap<usize, Ranges> = HashMap::new();
+        for i in self.diff_scroll..end {
+            let changed = matches!(detail.lines[i].kind, LineKind::Add | LineKind::Delete);
+            if changed && !self.changed_words.contains_key(&i) && !found.contains_key(&i) {
+                found.extend(changed_words(detail, i));
+            }
+        }
+        self.changed_words.extend(found);
     }
 
     /// The selected commit's diff, or `None` while it loads.
@@ -744,7 +895,9 @@ impl App {
         self.layout = Layout::new(self.refs.head.as_deref(), branches);
         self.rows.clear();
         self.index.clear();
-        self.search.matches.clear();
+        if !self.search.in_diff {
+            self.search.matches.clear();
+        }
         for i in 0..self.commits.len() {
             self.lay_out(i);
         }
@@ -757,7 +910,8 @@ impl App {
         let row = self.layout.push(&commit.oid, &commit.parents, branch);
         self.rows.push(row);
         self.index.insert(commit.oid.clone(), i);
-        if !self.search.query.is_empty() && matches(commit, &self.search.query.to_lowercase()) {
+        let searching = !self.search.in_diff && !self.search.query.is_empty();
+        if searching && matches(commit, &self.search.query.to_lowercase()) {
             self.search.matches.push(i);
         }
     }
@@ -813,47 +967,80 @@ impl App {
         }
     }
 
-    fn update_search(&mut self) {
+    /// The commits or lines of the diff that match the search.
+    fn find_matches(&self) -> Vec<usize> {
         let query = self.search.query.to_lowercase();
-        self.search.matches = if query.is_empty() {
-            Vec::new()
+        if query.is_empty() {
+            return Vec::new();
+        }
+        if self.search.in_diff {
+            let lines = self.loaded_detail().map_or(&[][..], |d| &d.lines);
+            let found = |i: &usize| !words::find(&lines[*i].text, &query).is_empty();
+            return (0..lines.len()).filter(found).collect();
+        }
+        (0..self.commits.len())
+            .filter(|&i| matches(&self.commits[i], &query))
+            .collect()
+    }
+
+    /// Where the search is: a commit or a line of the diff.
+    pub fn search_position(&self) -> usize {
+        if self.search.in_diff {
+            self.diff_cursor
         } else {
-            (0..self.commits.len())
-                .filter(|&i| matches(&self.commits[i], &query))
-                .collect()
-        };
-        let next = self.search.matches.iter().find(|&&i| i >= self.selected);
-        if let Some(&i) = next.or(self.search.matches.first()) {
+            self.selected
+        }
+    }
+
+    fn show_match(&mut self, i: usize) {
+        if self.search.in_diff {
+            self.show_line(i);
+        } else {
             self.jump(i);
+        }
+    }
+
+    fn update_search(&mut self) {
+        self.search.matches = self.find_matches();
+        let at = self.search_position();
+        let next = self.search.matches.iter().find(|&&i| i >= at);
+        if let Some(&i) = next.or(self.search.matches.first()) {
+            self.show_match(i);
         }
     }
 
     fn step_match(&mut self, forward: bool) {
         let found = &self.search.matches;
-        let at = found.partition_point(|&i| i < self.selected);
+        let current = self.search_position();
+        let at = found.partition_point(|&i| i < current);
         let next = if forward {
-            let after = found.partition_point(|&i| i <= self.selected);
+            let after = found.partition_point(|&i| i <= current);
             found.get(after).or(found.first())
         } else {
             at.checked_sub(1).map(|i| &found[i]).or(found.last())
         };
         if let Some(&i) = next {
-            self.jump(i);
+            self.show_match(i);
         }
     }
 
     fn run(&mut self, command: Command) {
         match command {
             Command::Search => {
+                self.remember();
                 self.search = Search {
                     typing: true,
+                    in_diff: self.focus != Focus::Graph,
                     ..Search::default()
                 };
-                self.zoom = false;
-                self.focus = Focus::Graph;
+                if self.search.in_diff {
+                    self.focus = Focus::Diff;
+                }
             }
             Command::NextMatch => self.step_match(true),
             Command::PreviousMatch => self.step_match(false),
+            Command::Back => self.travel(true),
+            Command::Forward => self.travel(false),
             Command::Refs => {
                 let items = self.refs.all.iter().map(|r| Item {
                     label: r.name.clone(),
@@ -864,12 +1051,14 @@ impl App {
             }
             Command::Head => {
                 if let Some(oid) = self.refs.head.clone() {
+                    self.remember();
                     self.goto(oid);
                 }
             }
             Command::Parent => {
                 let commit = self.commits.get(self.selected);
                 if let Some(oid) = commit.and_then(|c| c.parents.first()).cloned() {
+                    self.remember();
                     self.goto(oid);
                 }
             }
@@ -881,6 +1070,7 @@ impl App {
                     .iter()
                     .rposition(|c| c.parents.contains(oid));
                 if let Some(i) = child {
+                    self.remember();
                     self.jump(i);
                 }
             }
@@ -888,6 +1078,9 @@ impl App {
             Command::PreviousFile => self.step_file(-1),
             Command::Line => self.ask_line(),
             Command::Zoom => {
+                if !self.zoom {
+                    self.remember();
+                }
                 self.zoom = !self.zoom;
                 self.focus = if self.zoom { Focus::Diff } else { Focus::Graph };
             }
@@ -946,6 +1139,10 @@ impl App {
             Command::Push => self.push(),
             Command::Remotes => self.pick_remote(),
             Command::Upstream => self.pick_upstream(),
+            Command::Find => {
+                let title = "Find commits that added or removed this text";
+                self.prompt = Some(Prompt::new(title, Question::Find));
+            }
             Command::History => self.pick_file_history(),
             Command::Blame => self.blame(),
             Command::Compare => self.pick_comparison(),
@@ -968,13 +1165,30 @@ impl App {
                 self.error = None;
                 self.reload();
             }
+            Command::LastError => {
+                let Some(text) = self.last_error.clone() else {
+                    self.notice = Some("Nothing has gone wrong".into());
+                    return;
+                };
+                self.message = Some(Message {
+                    title: "Last error".into(),
+                    text,
+                    scroll: 0,
+                });
+            }
             Command::Palette => {
-                let items = COMMANDS.iter().map(|(command, label, key)| Item {
+                let items = commands().map(|(command, label, key)| Item {
                     label: (*label).into(),
                     hint: (*key).into(),
                     action: Action::Run(*command),
                 });
-                self.picker = Some(Picker::new("Commands", items.collect()));
+                let mut picker = Picker::new("Commands", items.collect());
+                let mut start = 0;
+                for (name, commands) in GROUPS {
+                    picker.headings.push((start, name));
+                    start += commands.len();
+                }
+                self.picker = Some(picker);
             }
             Command::Quit => self.quit = true,
         }
@@ -1065,6 +1279,15 @@ impl App {
         files
             .partition_point(|f| f.line <= self.diff_cursor)
             .checked_sub(1)
+    }
+
+    /// Moves the cursor of the diff to a line and centers it when it was out of view.
+    fn show_line(&mut self, line: usize) {
+        let height = usize::from(self.areas.diff.height).max(1);
+        if line < self.diff_scroll || line >= self.diff_scroll + height {
+            self.diff_scroll = line.saturating_sub(height / 2);
+        }
+        self.diff_cursor = line;
     }
 
     fn step_file(&mut self, delta: isize) {

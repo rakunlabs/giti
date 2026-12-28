@@ -3,6 +3,7 @@ mod git;
 mod graph;
 mod highlight;
 mod ui;
+mod words;
 
 use std::io::{stdin, stdout};
 use std::path::PathBuf;

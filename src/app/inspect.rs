@@ -3,7 +3,10 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use super::{Action, App, Command, Event, Focus, Item, Landing, Picker, Prompt, Question, View};
+use super::{
+    Action, App, Command, Event, Focus, Item, Landing, Lookup, Picker, Prompt, Question, Search,
+    View,
+};
 use crate::git::{FileCommit, INDEX, Operation, RefKind, Repo, WORKTREE};
 
 impl App {
@@ -39,24 +42,45 @@ impl App {
             Some(old) if self.local_selected() => old.clone(),
             _ => path[0].clone(),
         };
-        self.awaiting = Some(path.clone());
-        self.notice = Some("Reading the file's history…".into());
-        let (repo, events) = (self.repo.clone(), self.events.clone());
-        std::thread::spawn(move || {
-            let history = repo.file_history(&oid, &path);
-            let _ = events.send(Event::History(path, history.map_err(|e| e.to_string())));
+        self.look_up(Lookup::File(path.clone()), move |repo| {
+            repo.file_history(&oid, &path)
         });
     }
 
-    pub(super) fn show_history(&mut self, path: &str, history: Result<Vec<FileCommit>, String>) {
-        if self.awaiting.as_deref() != Some(path) {
+    pub(super) fn find_text(&mut self, text: &str) {
+        let text = text.to_owned();
+        self.look_up(Lookup::Text(text.clone()), move |repo| {
+            repo.commits_changing(&text)
+        });
+    }
+
+    /// Asks git in the background. The next key press stops waiting for the answer.
+    fn look_up(
+        &mut self,
+        lookup: Lookup,
+        ask: impl FnOnce(&Repo) -> anyhow::Result<Vec<FileCommit>> + Send + 'static,
+    ) {
+        self.awaiting = Some(lookup.clone());
+        self.notice = Some("Searching the history…".into());
+        let (repo, events) = (self.repo.clone(), self.events.clone());
+        std::thread::spawn(move || {
+            let found = ask(&repo).map_err(|e| e.to_string());
+            let _ = events.send(Event::Found(lookup, found));
+        });
+    }
+
+    pub(super) fn show_found(&mut self, lookup: Lookup, commits: Result<Vec<FileCommit>, String>) {
+        if self.awaiting.as_ref() != Some(&lookup) {
             return;
         }
         self.awaiting = None;
         self.notice = None;
-        let commits = match history {
+        let commits = match commits {
             Ok(commits) if commits.is_empty() => {
-                self.notice = Some("No commit has this file yet".into());
+                self.notice = Some(match lookup {
+                    Lookup::File(_) => "No commit has this file yet".into(),
+                    Lookup::Text(text) => format!("No commit added or removed {text}"),
+                });
                 return;
             }
             Ok(commits) => commits,
@@ -68,14 +92,39 @@ impl App {
         let items = commits.into_iter().map(|c| Item {
             label: c.subject,
             hint: format!("{} {}", c.author, c.date),
-            action: Action::GotoFile(c.oid, c.path),
+            action: match &lookup {
+                Lookup::File(_) => Action::GotoFile(c.oid, c.path),
+                Lookup::Text(text) => Action::GotoText(c.oid, c.path, text.clone()),
+            },
         });
-        self.picker = Some(Picker::new(format!("History of {path}"), items.collect()));
+        let items = items.collect();
+        let title = match &lookup {
+            Lookup::File(path) => format!("History of {path}"),
+            Lookup::Text(text) => format!("Changes of {text}"),
+        };
+        self.picker = Some(Picker::new(title, items));
     }
 
     pub(super) fn goto_file(&mut self, oid: String, path: String) {
+        self.land_in(oid, Landing::File(path));
+    }
+
+    /// Goes to a change of `text`, and searches for it so that `n` finds the others.
+    pub(super) fn goto_text(&mut self, oid: String, path: String, text: &str) {
+        self.land_in(oid, Landing::Text(path, text.to_owned()));
+        self.focus = Focus::Diff;
+        self.search = Search {
+            query: text.into(),
+            in_diff: true,
+            ..Search::default()
+        };
+        self.search.matches = self.find_matches();
+    }
+
+    fn land_in(&mut self, oid: String, landing: Landing) {
+        self.remember();
         self.view = None;
-        self.landing = Some(Landing::File(path));
+        self.landing = Some((oid.clone(), landing));
         self.goto(oid);
         if self.target.is_none() {
             self.land();
@@ -117,9 +166,9 @@ impl App {
             self.notice = Some(notice);
             return;
         };
+        self.remember();
         self.focus = Focus::Diff;
-        self.diff_cursor = line;
-        self.diff_scroll = line.saturating_sub(usize::from(self.areas.diff.height) / 2);
+        self.show_line(line);
     }
 
     /// Shows who last changed each line of the file under the cursor.
@@ -157,8 +206,8 @@ impl App {
         let mut below = detail.lines[start..lines.end.max(start)].iter();
         let line = below.find_map(|l| if old_side { l.old } else { l.new });
         let key = format!("{revision}:{path}");
-        self.landing = line.map(Landing::Line);
-        self.show_view(commit, key);
+        self.show_view(commit, key.clone());
+        self.landing = line.map(|line| (key, Landing::Line(line)));
     }
 
     /// Goes to the commit that last changed the line under the cursor of a blame.
@@ -182,17 +231,10 @@ impl App {
     }
 
     fn show_view(&mut self, commit: String, key: String) {
+        self.remember();
         self.view = Some(View { commit, key });
         self.focus = Focus::Diff;
         self.diff_anchor = None;
-    }
-
-    pub(super) fn close_view(&mut self) {
-        let path = self.view.take().and_then(|view| {
-            let (_, path) = view.key.split_once(':')?;
-            Some(path.to_owned())
-        });
-        self.landing = path.map(Landing::File);
     }
 
     pub(super) fn pick_comparison(&mut self) {
@@ -223,7 +265,6 @@ impl App {
 
     pub(super) fn compare(&mut self, base: &str, tip: &str) {
         if let Some(commit) = self.commits.get(self.selected).map(|c| c.oid.clone()) {
-            self.landing = None;
             self.show_view(commit, format!("{base}...{tip}"));
         }
     }

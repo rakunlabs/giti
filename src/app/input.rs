@@ -3,12 +3,15 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 
-use super::{Action, App, COMMANDS, Command, Focus, Search};
+use super::{Action, App, Command, Focus, Search, commands};
 
 impl App {
     pub(super) fn key(&mut self, key: KeyEvent) {
         self.notice = None;
         self.awaiting = None;
+        if let Some(error) = &self.error {
+            self.last_error = Some(error.clone());
+        }
         if !self.commits.is_empty() {
             self.error = None;
         }
@@ -17,6 +20,8 @@ impl App {
             && !key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && key.code == KeyCode::Char('c') {
             self.quit = true;
+        } else if self.message.is_some() {
+            self.message_key(key);
         } else if self.prompt.is_some() {
             self.prompt_key(key, ctrl);
         } else if self.picker.is_some() {
@@ -25,6 +30,25 @@ impl App {
             self.search_key(key, ctrl);
         } else {
             self.main_key(key, ctrl);
+        }
+    }
+
+    fn message_key(&mut self, key: KeyEvent) {
+        let Some(message) = &mut self.message else {
+            return;
+        };
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => message.scroll += 1,
+            KeyCode::Up | KeyCode::Char('k') => message.scroll = message.scroll.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => message.scroll += 10,
+            KeyCode::PageUp => message.scroll = message.scroll.saturating_sub(10),
+            KeyCode::Char('y') => {
+                self.clipboard = Some(message.text.clone());
+                self.notice = Some("Copied the text".into());
+                self.message = None;
+            }
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '!') => self.message = None,
+            _ => {}
         }
     }
 
@@ -47,11 +71,15 @@ impl App {
                 self.picker = None;
                 match action {
                     Some(Action::Run(command)) => self.run(command),
-                    Some(Action::Goto(oid)) => self.goto(oid),
+                    Some(Action::Goto(oid)) => {
+                        self.remember();
+                        self.goto(oid);
+                    }
                     Some(Action::Operate(operation)) => self.operate(operation),
                     Some(Action::Resolve(path, resolution)) => self.resolve(path, resolution),
                     Some(Action::Menu(title, options)) => self.menu(title, options),
                     Some(Action::GotoFile(oid, path)) => self.goto_file(oid, path),
+                    Some(Action::GotoText(oid, path, text)) => self.goto_text(oid, path, &text),
                     Some(Action::File(command, file)) => {
                         self.show_file(file);
                         self.run(command);
@@ -69,15 +97,11 @@ impl App {
                     Some(Action::Cancel) | None => {}
                 }
             }
-            KeyCode::Backspace => {
-                picker.query.pop();
-                picker.filter();
+            _ => {
+                if picker.query.key(key, ctrl) {
+                    picker.filter();
+                }
             }
-            KeyCode::Char(c) if !ctrl => {
-                picker.query.push(c);
-                picker.filter();
-            }
-            _ => {}
         }
     }
 
@@ -87,11 +111,6 @@ impl App {
         };
         match key.code {
             KeyCode::Esc => self.prompt = None,
-            KeyCode::Backspace => {
-                prompt.text.pop();
-            }
-            KeyCode::Char('u') if ctrl => prompt.text.clear(),
-            KeyCode::Char(c) if !ctrl => prompt.text.push(c),
             KeyCode::Enter => {
                 let text = prompt.text.trim().to_owned();
                 if text.is_empty() && !prompt.optional() {
@@ -101,7 +120,9 @@ impl App {
                 self.prompt = None;
                 self.answer(question, &text);
             }
-            _ => {}
+            _ => {
+                prompt.text.key(key, ctrl);
+            }
         }
     }
 
@@ -111,15 +132,11 @@ impl App {
             KeyCode::Enter => self.search.typing = false,
             KeyCode::Down => self.step_match(true),
             KeyCode::Up => self.step_match(false),
-            KeyCode::Backspace => {
-                self.search.query.pop();
-                self.update_search();
+            _ => {
+                if self.search.query.key(key, ctrl) {
+                    self.update_search();
+                }
             }
-            KeyCode::Char(c) if !ctrl => {
-                self.search.query.push(c);
-                self.update_search();
-            }
-            _ => {}
         }
     }
 
@@ -160,7 +177,9 @@ impl App {
                 if self.diff_anchor.take().is_some() {
                     return;
                 }
-                if self.view.is_some() {
+                if self.search.in_diff {
+                    self.search = Search::default();
+                } else if self.view.is_some() {
                     self.close_view();
                 } else if self.zoom {
                     self.run(Command::Zoom);
@@ -170,10 +189,11 @@ impl App {
                     self.focus = Focus::Graph;
                 }
             }
+            KeyCode::Backspace => self.run(Command::Back),
             KeyCode::Char('?') => self.run(Command::Palette),
             KeyCode::Char(c) => {
                 let hint = c.to_string();
-                if let Some((command, ..)) = COMMANDS.iter().find(|(_, _, key)| *key == hint) {
+                if let Some((command, ..)) = commands().find(|(_, _, key)| *key == hint) {
                     self.run(*command);
                 }
             }
@@ -195,8 +215,9 @@ impl App {
     }
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent) {
-        if self.picker.is_some() || self.prompt.is_some() {
+        if self.picker.is_some() || self.prompt.is_some() || self.message.is_some() {
             if let MouseEventKind::Down(_) = mouse.kind {
+                self.message = None;
                 self.picker = None;
                 self.prompt = None;
             }

@@ -78,6 +78,10 @@ impl App {
                 self.goto_line(text);
                 return;
             }
+            Question::Find => {
+                self.find_text(text);
+                return;
+            }
             Question::BranchName(name) => {
                 let args = ["branch", "-m", "--", &name, text];
                 Operation::new(&args, format!("Renamed {name} to {text}"))

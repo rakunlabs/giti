@@ -16,6 +16,7 @@ use crate::app::{App, Areas, Focus};
 use crate::git::{Commit, DetailLine, INDEX, LineKind, Origin, Ref, RefKind};
 use crate::graph::Row;
 use crate::highlight::Token;
+use crate::words::{self, Ranges};
 
 const BACKGROUND: Color = Color::from_u32(0x0a0a0a);
 const PANEL: Color = Color::from_u32(0x141414);
@@ -33,6 +34,8 @@ const ADDED: Color = Color::from_u32(0x15251c);
 const DELETED: Color = Color::from_u32(0x2d191d);
 const TAG: Color = Color::from_u32(0x5c4813);
 const TAG_TEXT: Color = Color::from_u32(0xffe08a);
+const ADDED_WORD: Color = Color::from_u32(0x2c5c3d);
+const DELETED_WORD: Color = Color::from_u32(0x74323b);
 const PICKED: Color = Color::from_u32(0x40342b);
 
 const LANES: [Color; crate::graph::COLORS as usize] = [
@@ -88,6 +91,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_diff(buf, app, diff);
     draw_files(buf, app, files);
     let cursor = draw_footer(buf, app, footer);
+    if let Some(message) = &mut app.message {
+        dialog::draw_message(buf, message, area);
+        return;
+    }
     let cursor = match (&app.prompt, &app.picker) {
         (Some(prompt), _) => Some(dialog::draw_prompt(buf, prompt, area)),
         (None, Some(picker)) => Some(dialog::draw_picker(buf, picker, area)),
@@ -201,7 +208,7 @@ fn draw_commit(buf: &mut Buffer, app: &App, i: usize, line: Rect, now: i64) {
         room,
     ));
 
-    let searching = !app.search.query.is_empty();
+    let searching = !app.search.in_diff && !app.search.query.is_empty();
     let color = if commit.is_local_changes() {
         YELLOW
     } else if searching && app.search.matches.binary_search(&i).is_err() {
@@ -316,6 +323,7 @@ fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
     let inner = padded(area);
     app.areas.diff = inner;
     draw_focus(buf, area, app.focus == Focus::Diff);
+    app.compare_words(inner.height.into());
     let detail = match app.current_detail() {
         Some(Ok(detail)) => detail,
         Some(Err(error)) => {
@@ -327,6 +335,11 @@ fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
     let last_number = detail.lines.iter().filter_map(|l| l.old.max(l.new)).max();
     let digits = last_number.unwrap_or(0).to_string().len().max(3);
     let picked = app.line_selection();
+    let query = if app.search.in_diff {
+        app.search.query.to_lowercase()
+    } else {
+        String::new()
+    };
     let visible = detail.lines.iter().enumerate().skip(app.diff_scroll);
     for (y, (i, line)) in (inner.y..inner.bottom()).zip(visible) {
         let row = Rect::new(inner.x, y, inner.width, 1);
@@ -338,13 +351,37 @@ fn draw_diff(buf: &mut Buffer, app: &mut App, area: Rect) {
             Some(origin) => draw_origin(buf, row, origin, above == Some(origin)),
             None => row,
         };
-        draw_detail_line(buf, row, line, tokens, digits, app.diff_column);
+        let code = draw_detail_line(buf, row, line, tokens, digits, app.diff_column);
         let row = Rect::new(inner.x, y, inner.width, 1);
         if picked.is_some_and(|(first, last)| (first..=last).contains(&i)) {
             buf.set_style(row, Style::new().bg(PICKED));
         } else if app.focus == Focus::Diff && i == app.diff_cursor {
             buf.set_style(row, Style::new().bg(BORDER));
         }
+        let color = if line.kind == LineKind::Add {
+            ADDED_WORD
+        } else {
+            DELETED_WORD
+        };
+        if let Some(changed) = app.changed_words.get(&i) {
+            mark(buf, code, &line.text, changed, Style::new().bg(color));
+        }
+        let found = words::find(&line.text, &query);
+        let style = Style::new().fg(BACKGROUND).bg(YELLOW);
+        mark(buf, code, &line.text, &found, style);
+    }
+}
+
+/// Styles parts of a text that was drawn in `area`, without its first `column` characters.
+fn mark(buf: &mut Buffer, (area, column): (Rect, usize), text: &str, parts: &Ranges, style: Style) {
+    let mut chars = text.char_indices();
+    let hidden = chars.nth(column).map_or(text.len(), |(i, _)| i);
+    for part in parts {
+        let (start, end) = (part.start.max(hidden), part.end.max(hidden));
+        let x = text[hidden..start].width().min(area.width.into()) as u16;
+        let left = area.width - x;
+        let width = text[start..end].width().min(left.into()) as u16;
+        buf.set_style(Rect::new(area.x + x, area.y, width, area.height), style);
     }
 }
 
@@ -370,6 +407,7 @@ fn now() -> i64 {
     now.map_or(0, |d| d.as_secs() as i64)
 }
 
+/// Returns where the text is, and how many of its characters are hidden on the left.
 fn draw_detail_line(
     buf: &mut Buffer,
     row: Rect,
@@ -377,7 +415,7 @@ fn draw_detail_line(
     tokens: &[(usize, Token)],
     digits: usize,
     column: usize,
-) {
+) -> (Rect, usize) {
     let (color, background) = match line.kind {
         LineKind::Add => (GREEN, Some(ADDED)),
         LineKind::Delete => (RED, Some(DELETED)),
@@ -398,7 +436,8 @@ fn draw_detail_line(
         LineKind::File => {
             let style = Style::new().fg(color).add_modifier(Modifier::BOLD);
             buf.set_stringn(row.x + 1, row.y, &line.text, width.saturating_sub(1), style);
-            return;
+            let left = row.width.saturating_sub(1);
+            return (Rect::new(row.right() - left, row.y, left, 1), 0);
         }
         LineKind::Meta => {
             let (label, value) = line.text.split_at_checked(11).unwrap_or(("", &line.text));
@@ -409,11 +448,11 @@ fn draw_detail_line(
                 TEXT
             };
             buf.set_stringn(x, row.y, value, usize::from(row.right() - x), color);
-            return;
+            return (row, 0);
         }
         _ => {
             buf.set_stringn(row.x, row.y, &line.text, width, color);
-            return;
+            return (row, 0);
         }
     };
     let number = |n: Option<u32>| n.map_or(String::new(), |n| n.to_string());
@@ -428,10 +467,10 @@ fn draw_detail_line(
     };
     let (x, _) = buf.set_stringn(row.x, row.y, gutter, width, BORDER);
     let (x, _) = buf.set_stringn(x, row.y, sign, usize::from(row.right() - x), color);
-    if x < row.right() {
-        let area = Rect::new(x + 1, row.y, row.right() - x - 1, 1);
-        code_line(&line.text, tokens, color, column).render(area, buf);
-    }
+    let left = (row.right() - x).saturating_sub(1);
+    let area = Rect::new(row.right() - left, row.y, left, 1);
+    code_line(&line.text, tokens, color, column).render(area, buf);
+    (area, column)
 }
 
 /// Splits code into colored spans. Text without a token gets the color of the line.
@@ -528,21 +567,29 @@ fn draw_files(buf: &mut Buffer, app: &mut App, area: Rect) {
 fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) -> Option<(u16, u16)> {
     buf.set_style(area, Style::new().bg(ELEMENT));
     let width = usize::from(area.width);
-    if app.search.typing || !app.search.query.is_empty() {
+    let quiet = app.error.is_none() && app.notice.is_none();
+    if app.search.typing || (quiet && !app.search.query.is_empty()) {
         let (x, _) = buf.set_stringn(area.x + 1, area.y, "/ ", width, PRIMARY);
         let room = usize::from(area.width / 2);
-        let query = fit_end(&app.search.query, room);
-        let (x, _) = buf.set_stringn(x, area.y, query, room, TEXT);
+        let cursor = dialog::draw_field(buf, x, area.y, room as u16, &app.search.query);
+        let x = x + app.search.query.width().min(room) as u16;
         let found = &app.search.matches;
-        let position = found.binary_search(&app.selected).map_or(0, |i| i + 1);
+        let position = found
+            .binary_search(&app.search_position())
+            .map_or(0, |i| i + 1);
         let hint = if app.search.typing {
             "enter keep  esc clear"
         } else {
             "n next  N previous  esc clear"
         };
-        let text = format!("{position}/{}   {hint} ", found.len());
+        let what = if app.search.in_diff {
+            "in this diff"
+        } else {
+            "commits"
+        };
+        let text = format!("{position}/{} {what}   {hint} ", found.len());
         draw_right(buf, area, x + 1, &text);
-        return app.search.typing.then_some((x, area.y));
+        return app.search.typing.then_some((cursor, area.y));
     }
 
     let root = app.repo.root();
@@ -580,8 +627,21 @@ fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) -> Option<(u16, u16)> {
         spans.push(Span::styled(format!("  {name} in progress"), YELLOW));
     }
     if let Some(error) = &app.error {
-        let line = error.lines().next().unwrap_or("git failed");
-        spans.push(Span::styled(format!("  {line}"), RED));
+        // Git often explains itself before or after the line that matters.
+        let is_reason = |l: &&str| l.starts_with("fatal:") || l.starts_with("error:");
+        let first = error.lines().find(|l| !l.trim().is_empty());
+        let line = error.lines().find(is_reason).or(first);
+        let line = line.unwrap_or("git failed");
+        let used: usize = spans.iter().map(Span::width).sum();
+        let room = width.saturating_sub(used + 2);
+        let more = "  ! shows all";
+        if error.trim().lines().count() > 1 || line.width() > room {
+            let line = fit(line, room.saturating_sub(more.len()));
+            spans.push(Span::styled(format!("  {line}"), RED));
+            spans.push(Span::styled(more, TEXT));
+        } else {
+            spans.push(Span::styled(format!("  {line}"), RED));
+        }
     } else if let Some(notice) = &app.notice {
         spans.push(Span::styled(format!("  {notice}"), GREEN));
     } else {
@@ -592,35 +652,90 @@ fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) -> Option<(u16, u16)> {
     let line = Line::from(spans);
     let end = area.x + (line.width() as u16).min(area.width);
     line.render(area, buf);
-    draw_right(buf, area, end + 1, &key_hints(app));
+    let room = usize::from(area.right().saturating_sub(end + 1));
+    draw_right(buf, area, end + 1, &join_hints(&key_hints(app), room));
     None
 }
 
-/// The keys that matter most for what is selected.
-fn key_hints(app: &App) -> String {
+/// Leaves out the last hints that don't fit, but keeps the command list.
+fn join_hints(hints: &[String], room: usize) -> String {
+    let last = "ctrl+p commands ";
+    let mut text = String::new();
+    for hint in hints {
+        if text.width() + hint.width() + 2 + last.len() > room {
+            break;
+        }
+        text.push_str(hint);
+        text.push_str("  ");
+    }
+    text + last
+}
+
+/// The keys that help most with what is on screen, the most useful ones first.
+fn key_hints(app: &App) -> Vec<String> {
+    let mut hints: Vec<String> = Vec::new();
+    let mut add = |more: &[&str]| hints.extend(more.iter().map(|h| (*h).to_owned()));
+    if app.diff_anchor.is_none() {
+        if app.view.is_some() || app.zoom {
+            add(&["esc close"]);
+        }
+        if !app.back.is_empty() {
+            add(&["< back"]);
+        }
+    }
+    let on_code = app.focus != Focus::Graph;
     if let Some(view) = &app.view {
-        return if view.key.contains(':') {
-            "enter go to commit  : go to line  L file history  esc back ".into()
+        if view.key.contains(':') {
+            add(&["enter go to commit", "/ search", ": line", "L history"]);
         } else {
-            "[ ] files  esc back ".into()
+            add(&["[ ] files", "/ search", "w blame", "L history"]);
+        }
+    } else if app.has_conflicts() {
+        add(&["x resolve conflict", "s stage file"]);
+    } else if app.local_selected() {
+        let staged = app.commits[app.selected].oid == INDEX;
+        let verb = if staged { "unstage" } else { "stage" };
+        let what = match app.focus {
+            Focus::Graph => "all",
+            Focus::Files => "file",
+            Focus::Diff if app.diff_anchor.is_some() => "lines",
+            Focus::Diff => "hunk",
         };
+        add(&[&format!("s {verb} {what}")]);
+        if !staged {
+            add(&[&format!("d discard {what}")]);
+        }
+        if app.diff_anchor.is_some() {
+            add(&["esc cancel"]);
+        } else if on_code {
+            add(&["v select lines"]);
+        }
+        if app.status.staged > 0 {
+            add(&["C commit"]);
+        }
+        add(&["tab focus", "S stash"]);
+    } else if on_code {
+        add(&["/ search", "w blame", "L history", "[ ] files", ": line"]);
+    } else {
+        match &app.refs.upstream {
+            Some(upstream) if upstream.behind > 0 => add(&["u pull"]),
+            Some(upstream) if upstream.ahead > 0 => add(&["P push"]),
+            None if app.refs.branch.is_some() => add(&["P push"]),
+            _ => {}
+        }
+        add(&[
+            "enter open",
+            "/ search",
+            "o checkout",
+            "m merge",
+            "e rebase",
+            "E edit",
+        ]);
     }
-    if !app.local_selected() {
-        return "o checkout  m merge  u pull  P push  / search  ctrl+p commands ".into();
+    if app.refs.unfinished.is_some() {
+        add(&["ctrl+p continue or abort"]);
     }
-    if app.has_conflicts() {
-        return "x resolve conflict  s stage file  ctrl+p continue or abort ".into();
-    }
-    let staged = app.commits[app.selected].oid == INDEX;
-    let verb = if staged { "unstage" } else { "stage" };
-    let what = match app.focus {
-        Focus::Graph => "all",
-        Focus::Files => "file",
-        Focus::Diff if app.diff_anchor.is_some() => "lines",
-        Focus::Diff => "hunk",
-    };
-    let discard = if staged { "" } else { "d discard  " };
-    format!("tab focus  s {verb} {what}  {discard}v select lines  C commit  ctrl+p commands ")
+    hints
 }
 
 fn draw_right(buf: &mut Buffer, area: Rect, from: u16, text: &str) {
@@ -865,7 +980,7 @@ mod tests {
         let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let key = KeyEvent::new(KeyCode::Char(']'), altgr);
         app.handle(Event::Input(Input::Key(key)));
-        assert_eq!(app.search.query, "]");
+        assert_eq!(&*app.search.query, "]");
     }
 
     #[test]
@@ -909,6 +1024,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn changes_and_matches_are_marked() {
+        let (mut app, _dir) = app();
+        let patch = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-call(日本, one)\n\
+            +call(日本, two)\n";
+        app.detail = Some((app.commits[0].oid.clone(), Ok(Detail::from_patch(patch))));
+        screen(&mut app, 60, 10);
+        press(&mut app, "\n/two\n");
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let marked = |color| -> String {
+            let cells = buffer.content().iter().filter(|c| c.bg == color);
+            cells.map(|c| c.symbol()).collect()
+        };
+        assert_eq!(marked(DELETED_WORD), "one");
+        assert_eq!(marked(YELLOW), "two");
+    }
+
+    #[test]
+    fn hints_that_fit_are_shown() {
+        let hints = ["a one".to_owned(), "b two".to_owned()];
+        assert_eq!(join_hints(&hints, 80), "a one  b two  ctrl+p commands ");
+        assert_eq!(join_hints(&hints, 25), "a one  ctrl+p commands ");
+        assert_eq!(join_hints(&hints, 3), "ctrl+p commands ");
+    }
+
+    #[test]
+    fn long_errors_can_be_read() {
+        let (mut app, _dir) = app();
+        let error = format!(
+            "hint: read this\nfatal: it broke\n{}the end",
+            "x\n".repeat(30)
+        );
+        app.error = Some(error);
+        let rows = screen(&mut app, 100, 24);
+        assert!(
+            rows[23].contains("fatal: it broke  ! shows all"),
+            "{}",
+            rows[23]
+        );
+        press(&mut app, "j!");
+        let shown = |app: &mut App, text: &str| {
+            let rows = screen(app, 100, 24);
+            rows.iter().any(|r| r.contains(text))
+        };
+        assert!(shown(&mut app, "hint: read this"));
+        assert!(!shown(&mut app, "the end"));
+        press(&mut app, "      ");
+        assert!(shown(&mut app, "the end"));
+        press(&mut app, "q");
+        assert!(app.message.is_none() && !app.quit);
     }
 
     #[test]

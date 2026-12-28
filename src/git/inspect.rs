@@ -112,19 +112,37 @@ impl Repo {
             "--",
             path,
         ])?;
-        let commits = text.split('\x01').filter_map(|record| {
-            let (header, paths) = record.split_once('\n')?;
-            let mut fields = header.splitn(4, '\x1f');
-            let changed = paths.lines().find(|line| !line.is_empty());
-            Some(FileCommit {
-                oid: fields.next()?.to_owned(),
-                date: fields.next()?.to_owned(),
-                author: clean(fields.next()?),
-                subject: clean(fields.next()?),
-                path: changed.map_or_else(|| path.to_owned(), unquote),
-            })
-        });
-        Ok(commits.collect())
+        Ok(parse_found(&text, path))
+    }
+
+    /// Commits on any branch that added or removed `text`. Case matters if it has capitals.
+    pub fn commits_changing(&self, text: &str) -> Result<Vec<FileCommit>> {
+        let pickaxe = format!("-S{text}");
+        let mut args = vec![
+            "log",
+            "--name-only",
+            "--no-color",
+            "--no-show-signature",
+            "--no-ext-diff",
+            "--no-textconv",
+            MAX_ENTRIES,
+            "--format=%x01%H%x1f%as%x1f%an%x1f%s",
+            "--branches",
+            "--remotes",
+            "--tags",
+            &pickaxe,
+        ];
+        if !text.chars().any(char::is_uppercase) {
+            args.push("-i");
+        }
+        if self
+            .output(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_ok()
+        {
+            args.push("HEAD");
+        }
+        args.push("--");
+        Ok(parse_found(&self.output(&args)?, ""))
     }
 
     /// What happened to a branch or HEAD, newest first.
@@ -189,6 +207,22 @@ impl Repo {
         let url = self.output(&["remote", "get-url", "--", remote]).ok()?;
         WebPage::new(url.trim())
     }
+}
+
+fn parse_found(text: &str, path: &str) -> Vec<FileCommit> {
+    let commits = text.split('\x01').filter_map(|record| {
+        let (header, paths) = record.split_once('\n')?;
+        let mut fields = header.splitn(4, '\x1f');
+        let changed = paths.lines().find(|line| !line.is_empty());
+        Some(FileCommit {
+            oid: fields.next()?.to_owned(),
+            date: fields.next()?.to_owned(),
+            author: clean(fields.next()?),
+            subject: clean(fields.next()?),
+            path: changed.map_or_else(|| path.to_owned(), unquote),
+        })
+    });
+    commits.collect()
 }
 
 fn parse_blame(text: &str) -> Vec<DetailLine> {

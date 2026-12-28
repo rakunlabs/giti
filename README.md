@@ -57,13 +57,15 @@ Press `ctrl+p` for a searchable list of every command.
 | `J` `K` `space` | Scroll the diff from the graph |
 | `[` `]` | Previous or next file |
 | `:` | Go to a line number in the file, in a diff or a blame |
-| `/` `n` `N` | Search messages, authors and SHAs |
+| `/` `n` `N` | Search messages, authors and SHAs, or the diff while it has the focus |
+| `<` `>` | Go back to where you were, and forward again. `backspace` goes back too. |
 | `b` | Go to a branch or tag |
 | `H` `p` `c` | Go to HEAD, the parent or the child |
 | `y` | Copy the SHA |
 | `z` | Show lines between commits |
 | `+` `-` | Resize the graph. You can also drag the divider. |
 | `r` | Reload. Changes also show up by themselves. |
+| `!` | Show the last error in full |
 | `q` | Quit |
 
 ### Stage and commit
@@ -108,12 +110,13 @@ giti asks before it deletes a branch or tag, removes a remote, drops a stash, ab
 
 | Key | Does |
 |---|---|
+| `i` | Find the commits on any branch that added or removed a text |
 | `L` | List the commits that changed a file, also under its old names |
 | `w` | Blame: show who last changed each line of a file. `enter` goes to that commit. |
 | `a` | Show what the selected commit adds to a branch, tag or other commit, like a pull request does |
 | `W` | Open the commit, the repository or a new pull request in the browser |
 
-`esc` goes back to the commit's own diff.
+`esc` closes these views and goes back to the commit's own diff.
 
 ### Change history
 

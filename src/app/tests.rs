@@ -797,6 +797,92 @@ fn lines_are_found_by_number() {
 }
 
 #[test]
+fn the_last_place_is_one_key_away() {
+    let mut s = Session::new();
+    let work = s.work();
+    let text = |mid: &str| format!("{}{mid}\n{}", "a\n".repeat(60), "b\n".repeat(60));
+    commit(&work, "g", &text("one"));
+    commit(&work, "g", &text("two"));
+    commit(&work, "h", "last");
+    s.press("r");
+    s.app.select(1);
+    s.settle();
+    let subject = |s: &Session| s.app.commits[s.app.selected].subject.clone();
+    let newer = subject(&s);
+    s.press("\n");
+    assert!(s.app.zoom);
+    s.press(":61\n");
+    let line = s.app.diff_cursor;
+    s.press("w");
+    assert!(s.app.view.is_some());
+    s.press(":5\n");
+    s.press("\n");
+    assert_ne!(subject(&s), newer);
+
+    // Back to the blame and the line in it, then out of the blame.
+    s.press("<");
+    assert_eq!((subject(&s), s.app.view.is_some()), (newer.clone(), true));
+    assert_eq!(s.app.diff_cursor, 5);
+    s.press(">");
+    assert_ne!(subject(&s), newer);
+    s.press("<");
+    s.app.handle(Event::Input(Input::Key(KeyCode::Esc.into())));
+    s.settle();
+    assert!(s.app.view.is_none() && s.app.zoom);
+    assert_eq!(s.app.diff_cursor, line);
+    s.press("<<");
+    assert!(!s.app.zoom);
+    s.press("H<");
+    assert_eq!(subject(&s), newer);
+
+    // A commit that is gone is skipped.
+    s.press("H");
+    s.press("p");
+    git(&work, &["reset", "-q", "--hard", "HEAD~1"]);
+    s.press("r");
+    s.press("<<<<<<<<");
+    assert!(s.app.notice.as_ref().unwrap().contains("nothing"));
+}
+
+#[test]
+fn text_is_found_in_the_diff_and_in_all_commits() {
+    let mut s = Session::new();
+    let work = s.work();
+    commit(&work, "g", "x\nNeedle\ny\nneedle\n");
+    commit(&work, "g", "x\ny\nneedle\n");
+    commit(&work, "h", "unrelated");
+    s.press("r");
+    s.press("i");
+    s.press("Needle\n");
+    let picker = s.app.picker.as_ref().unwrap();
+    assert_eq!(picker.items.len(), 2);
+    s.press("\n");
+    let line = |s: &Session| {
+        let line = &s.app.loaded_detail().unwrap().lines[s.app.diff_cursor];
+        (line.kind, line.text.clone())
+    };
+    assert_eq!(line(&s), (LineKind::Delete, "Needle".into()));
+
+    s.press("/y\n");
+    assert_eq!(line(&s).1, "y");
+    s.press("/needle\n");
+    let first = s.app.diff_cursor;
+    s.press("n");
+    assert_ne!(s.app.diff_cursor, first);
+    let count = s.app.search.matches.len();
+    // The search goes on in the next diff.
+    s.app.focus = Focus::Graph;
+    s.press("g");
+    assert!(s.app.search.in_diff && s.app.search.matches.len() < count);
+    s.app.handle(Event::Input(Input::Key(KeyCode::Esc.into())));
+    s.press("/unrelated\n");
+    assert!(!s.app.search.in_diff);
+    assert_eq!(s.app.commits[s.app.selected].subject, "unrelated");
+    s.press("inothing at all\n");
+    assert!(s.app.notice.as_ref().unwrap().contains("No commit"));
+}
+
+#[test]
 fn commands_are_found_by_their_git_names() {
     let mut s = Session::new();
     for (name, command) in [
