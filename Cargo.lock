@@ -596,6 +596,7 @@ dependencies = [
  "nucleo-matcher",
  "proptest",
  "ratatui",
+ "sha2",
  "signal-hook",
  "syntect",
  "tempfile",

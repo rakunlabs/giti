@@ -1060,7 +1060,7 @@ fn a_reload_keeps_the_place_deep_in_the_history() {
 fn random_keys_do_no_harm() {
     use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend};
-    let keys: Vec<char> = "/nN<>bHpc[]:|iLwaFysvdCASUxoBTDmeVXEZPRt!zrjkgGJKhl+-? 123abxHEAD~"
+    let keys: Vec<char> = "/nN<>bHpc[]:|OiLwaFysvdCASUxoBTDmeVXEZPRt!zrjkgGJKhl+-? 123abxHEAD~"
         .chars()
         .collect();
     let special = [

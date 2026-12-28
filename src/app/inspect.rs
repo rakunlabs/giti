@@ -467,6 +467,7 @@ impl App {
         next.generation.store(generation, Ordering::Relaxed);
         next.epoch.store(epoch, Ordering::Relaxed);
         next.compact = self.compact;
+        next.graph_only = self.graph_only;
         next.split = self.split;
         next.side_by_side = self.side_by_side;
         next.areas = std::mem::take(&mut self.areas);

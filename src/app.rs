@@ -254,6 +254,8 @@ pub struct App {
     wide: bool,
     /// The rows of `detail` while it is shown side by side.
     columns: Option<Columns>,
+    /// Hides the diff while the graph has the focus.
+    pub graph_only: bool,
     pub compact: bool,
     /// Height of the graph in thousandths of the space it shares with the diff.
     pub split: u16,
@@ -331,6 +333,7 @@ impl App {
             side_by_side: false,
             wide: true,
             columns: None,
+            graph_only: false,
             compact: true,
             split: 480,
             dragging: false,
@@ -707,10 +710,23 @@ impl App {
         }
     }
 
+    pub fn diff_hidden(&self) -> bool {
+        self.graph_only && !self.zoom && self.focus == Focus::Graph
+    }
+
+    fn toggle_graph_only(&mut self) {
+        self.graph_only = !self.diff_hidden();
+        if self.graph_only {
+            self.zoom = false;
+            self.focus = Focus::Graph;
+            self.diff_anchor = None;
+        }
+    }
+
     fn resize(&mut self, height: u16) {
         // The divider takes one row.
         let room = u32::from(self.areas.main.height.saturating_sub(1));
-        if room > 6 && !self.zoom {
+        if room > 6 && !self.zoom && !self.diff_hidden() {
             let height = u32::from(height).clamp(3, room - 3);
             self.split = (height * 1000).div_ceil(room) as u16;
         }

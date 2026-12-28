@@ -19,6 +19,7 @@ pub enum Command {
     Line,
     Zoom,
     SideBySide,
+    GraphOnly,
     Stage,
     SelectLines,
     Discard,
@@ -88,6 +89,11 @@ const GROUPS: &[(&str, &[Entry])] = &[
         &[
             (Command::Zoom, "Toggle full-screen diff", "enter"),
             (Command::SideBySide, "Toggle side-by-side diff (split)", "|"),
+            (
+                Command::GraphOnly,
+                "Show only the graph, hide the diff",
+                "O",
+            ),
             (
                 Command::Find,
                 "Find commits that changed a text (log -S)",
@@ -239,6 +245,7 @@ impl App {
                 self.focus = if self.zoom { Focus::Diff } else { Focus::Graph };
             }
             Command::SideBySide => self.toggle_columns(),
+            Command::GraphOnly => self.toggle_graph_only(),
             Command::Stage => self.stage(),
             Command::SelectLines => {
                 self.focus = Focus::Diff;

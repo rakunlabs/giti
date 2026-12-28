@@ -26,6 +26,14 @@ curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | su
 curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GITI_VERSION=0.2.1 sh
 ```
 
+To update later, run:
+
+```sh
+giti update
+```
+
+It installs the latest release over the current one, after checking its checksum. If giti is installed for all users, use `sudo giti update`. giti never looks for updates by itself.
+
 On Windows, download `giti-windows-x86_64.zip` from the [latest release](https://github.com/rakunlabs/giti/releases/latest) and put `giti.exe` in a folder in your `PATH`.
 
 You can also download any archive from the [releases page](https://github.com/rakunlabs/giti/releases), or build it with Rust 1.88 or newer:
@@ -63,6 +71,7 @@ Press `ctrl+p` for a searchable list of every command.
 | `H` `p` `c` | Go to HEAD, the parent or the child |
 | `y` | Copy the SHA |
 | `z` | Show lines between commits |
+| `O` | Show only the graph. The diff comes back while you use it, such as with `enter` or `tab`. |
 | `+` `-` | Resize the graph. You can also drag the divider. |
 | `r` | Reload. Changes also show up by themselves. |
 | `!` | Show the last error in full |

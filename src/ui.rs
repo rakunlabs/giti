@@ -65,6 +65,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.areas.main = main;
     let (top, divider, bottom) = if app.zoom {
         (Rect::ZERO, Rect::ZERO, main)
+    } else if app.diff_hidden() {
+        (main, Rect::ZERO, Rect::ZERO)
     } else {
         let room = main.height - 1;
         let height = (u32::from(room) * u32::from(app.split) / 1000) as u16;
@@ -86,9 +88,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(files_width)]).areas(bottom);
 
     draw_graph(buf, app, top);
-    draw_divider(buf, divider, app.dragging);
-    diff::draw_diff(buf, app, diff);
-    draw_files(buf, app, files);
+    if app.diff_hidden() {
+        app.areas.diff = Rect::ZERO;
+        app.areas.files = Rect::ZERO;
+    } else {
+        draw_divider(buf, divider, app.dragging);
+        diff::draw_diff(buf, app, diff);
+        draw_files(buf, app, files);
+    }
     let cursor = draw_footer(buf, app, footer);
     if let Some(message) = &mut app.message {
         dialog::draw_message(buf, message, area);
@@ -498,6 +505,9 @@ fn key_hints(app: &App) -> Vec<String> {
             add(&["< back"]);
         }
     }
+    if app.diff_hidden() {
+        add(&["O show diff"]);
+    }
     let on_code = app.focus != Focus::Graph;
     if let Some(view) = &app.view {
         if view.key.contains(':') {
@@ -900,6 +910,35 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("old one") && r.contains("new one"))
         );
+    }
+
+    #[test]
+    fn the_graph_can_be_shown_alone() {
+        let (mut app, _dir) = app();
+        let detail = Detail::with_line(LineKind::Message, "the message");
+        app.detail = Some((app.commits[0].oid.clone(), Ok(detail)));
+        let shown = |app: &mut App| {
+            let rows = screen(app, 100, 20);
+            rows.iter().any(|r| r.contains("the message"))
+        };
+        assert!(shown(&mut app));
+        press(&mut app, "O");
+        assert!(!shown(&mut app));
+        assert_eq!(app.areas.graph.height, 19);
+        press(&mut app, "+-");
+        assert_eq!(app.split, 480);
+
+        // The diff comes back while it is used.
+        press(&mut app, "\n");
+        assert!(shown(&mut app));
+        press(&mut app, "\n");
+        assert!(!shown(&mut app));
+        app.handle(Event::Input(Input::Key(KeyCode::Tab.into())));
+        assert!(shown(&mut app));
+        press(&mut app, "O");
+        assert!(!shown(&mut app));
+        press(&mut app, "O");
+        assert!(shown(&mut app));
     }
 
     #[test]

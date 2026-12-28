@@ -1,6 +1,6 @@
 //! Searches the commits, or the lines of the open diff.
 
-use super::{App, Field};
+use super::{App, Field, Focus};
 use crate::git::Commit;
 use crate::words;
 
@@ -41,6 +41,9 @@ impl App {
 
     pub(super) fn show_match(&mut self, i: usize) {
         if self.search.in_diff {
+            if self.diff_hidden() {
+                self.focus = Focus::Diff;
+            }
             self.show_line(i);
         } else {
             self.jump(i);
