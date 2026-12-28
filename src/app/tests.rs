@@ -391,6 +391,110 @@ fn tags_and_remote_branches_are_shared_and_deleted() {
 }
 
 #[test]
+fn remotes_are_shown_and_changed() {
+    let mut s = Session::new();
+    s.press("P");
+    s.press("R");
+    s.choose("origin  ../origin");
+    s.choose("Copy URL");
+    assert_eq!(s.app.clipboard.as_deref(), Some("../origin"));
+
+    s.press("R");
+    s.choose("origin");
+    s.choose("Change URL");
+    // The prompt starts with the old URL.
+    s.press("2\n");
+    let url = ["config", "remote.origin.url"];
+    assert_eq!(git(&s.work(), &url), "../origin2");
+
+    git(
+        &s.work(),
+        &["remote", "set-url", "--push", "origin", "../push"],
+    );
+    s.press("R");
+    s.choose("origin");
+    s.choose("Change push URL ../push");
+    s.press("2\n");
+    let push_url = ["config", "remote.origin.pushurl"];
+    assert_eq!(git(&s.work(), &push_url), "../push2");
+    assert_eq!(git(&s.work(), &url), "../origin2");
+
+    s.press("R");
+    s.choose("origin");
+    s.choose("Rename");
+    s.press("al\n");
+    assert_eq!(s.app.refs.upstream.as_ref().unwrap().name, "original/main");
+
+    s.press("R");
+    s.choose("Add a remote");
+    s.press("fork\n../fork\n");
+    assert_eq!(s.app.repo.remotes().unwrap(), ["fork", "original"]);
+
+    s.press("R");
+    s.choose("original");
+    s.choose("Remove");
+    s.choose("Remove it");
+    assert_eq!(s.app.repo.remotes().unwrap(), ["fork"]);
+    assert!(s.app.refs.all.iter().all(|r| r.kind != RefKind::Remote));
+}
+
+#[test]
+fn the_upstream_is_shown_and_changed() {
+    let mut s = Session::new();
+    s.press("t");
+    assert!(s.app.picker.is_none());
+    assert!(s.app.notice.as_ref().unwrap().contains("no upstream"));
+    s.press("P");
+    s.press("Bfeat\n");
+    s.press("t");
+    assert_eq!(s.app.picker.as_ref().unwrap().title, "feat has no upstream");
+    s.choose("origin/main");
+    let upstream = s.app.refs.upstream.as_ref().unwrap();
+    assert_eq!(
+        (upstream.name.as_str(), upstream.remote.as_str()),
+        ("origin/main", "origin")
+    );
+
+    git(&s.work(), &["update-ref", "-d", "refs/remotes/origin/main"]);
+    s.press("r");
+    assert_eq!(s.app.refs.upstream, None);
+    assert_eq!(s.app.refs.missing_upstream.as_deref(), Some("origin/main"));
+    s.press("t");
+    s.choose("Remove the upstream");
+    assert_eq!(s.app.refs.missing_upstream, None);
+}
+
+#[test]
+fn a_branch_is_rebased_onto_another() {
+    let mut s = Session::new();
+    let work = s.work();
+    git(&work, &["checkout", "-qb", "feat"]);
+    commit(&work, "g", "mine");
+    commit(&work, "f", "my edit");
+    git(&work, &["checkout", "-q", "main"]);
+    commit(&work, "f", "main moved");
+    git(&work, &["push", "-q", "origin", "main"]);
+    git(&work, &["checkout", "-q", "feat"]);
+    s.press("r");
+    s.press("e");
+    assert_eq!(s.app.picker.as_ref().unwrap().title, "Rebase feat onto");
+    s.choose("origin/main");
+    assert_eq!(s.app.refs.unfinished, Some("rebase"));
+
+    s.press("g");
+    s.press("x");
+    s.choose("(my edit)");
+    s.app.run(Command::Continue);
+    s.settle();
+    assert_eq!(s.app.refs.unfinished, None);
+    assert_eq!(s.app.refs.branch.as_deref(), Some("feat"));
+    assert_eq!(
+        git(&work, &["log", "--format=%s"]),
+        "my edit\nmine\nmain moved\nfirst"
+    );
+}
+
+#[test]
 fn remote_names_can_have_slashes() {
     let remotes = ["team".to_owned(), "team/x".to_owned()];
     assert_eq!(

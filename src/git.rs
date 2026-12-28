@@ -72,6 +72,8 @@ pub struct Refs {
     pub head: Option<String>,
     pub branch: Option<String>,
     pub upstream: Option<Upstream>,
+    /// The upstream's name if it is set but was deleted or never fetched.
+    pub missing_upstream: Option<String>,
     /// The git command waiting to be continued or aborted, such as `merge`.
     pub unfinished: Option<&'static str>,
     pub all: Vec<Ref>,
@@ -96,6 +98,15 @@ pub struct Upstream {
 pub struct Stash {
     pub oid: String,
     pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remote {
+    pub name: String,
+    /// As written in the config, before any `insteadOf` rules.
+    pub url: String,
+    /// Where pushes go, if that is somewhere else.
+    pub push_url: Option<String>,
 }
 
 /// A git command that changes the repository.
@@ -231,6 +242,12 @@ impl Repo {
         let branch = branch.ok().map(|s| s.trim().to_owned());
         let mut refs = parse_refs(&list, head, branch);
         refs.upstream = refs.branch.as_deref().and_then(|b| self.upstream(b));
+        if let (Some(branch), None) = (&refs.branch, &refs.upstream) {
+            let full = format!("refs/heads/{branch}");
+            let name = self.output(&["for-each-ref", "--format=%(upstream:short)", &full]);
+            let name = name.ok().map(|s| s.trim().to_owned());
+            refs.missing_upstream = name.filter(|s| !s.is_empty());
+        }
         refs.unfinished = self.unfinished();
         Ok(refs)
     }
@@ -279,6 +296,28 @@ impl Repo {
     pub fn remotes(&self) -> Result<Vec<String>> {
         let text = self.output(&["remote"])?;
         Ok(text.lines().map(str::to_owned).collect())
+    }
+
+    pub fn remote_urls(&self) -> Result<Vec<Remote>> {
+        let names = self.remotes()?;
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Fails when no remote has a URL.
+        let pattern = r"^remote\..*\.(url|pushurl)$";
+        let config = self.output(&["config", "-z", "--get-regexp", pattern]);
+        let config = config.unwrap_or_default();
+        let find = |name: &str, key: &str| {
+            let key = format!("remote.{name}.{key}");
+            let mut entries = config.split('\0').filter_map(|e| e.split_once('\n'));
+            entries.find(|(k, _)| *k == key).map(|(_, v)| v.to_owned())
+        };
+        let remotes = names.into_iter().map(|name| Remote {
+            url: find(&name, "url").unwrap_or_default(),
+            push_url: find(&name, "pushurl"),
+            name,
+        });
+        Ok(remotes.collect())
     }
 
     /// Newest first, so the position is the number in `stash@{0}`.

@@ -50,6 +50,11 @@ impl App {
                     Some(Action::Operate(operation)) => self.operate(operation),
                     Some(Action::Resolve(path, resolution)) => self.resolve(path, resolution),
                     Some(Action::Menu(title, options)) => self.menu(title, options),
+                    Some(Action::Ask(prompt)) => self.prompt = Some(prompt),
+                    Some(Action::Copy(text)) => {
+                        self.notice = Some(format!("Copied {text}"));
+                        self.clipboard = Some(text);
+                    }
                     Some(Action::Cancel) | None => {}
                 }
             }

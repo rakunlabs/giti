@@ -528,12 +528,19 @@ fn draw_footer(buf: &mut Buffer, app: &App, area: Rect) -> Option<(u16, u16)> {
         Span::styled(format!(" {}", fit(branch, 32)), TEXT),
     ];
     if let Some(upstream) = &app.refs.upstream {
+        let name = format!(" → {}", fit(&upstream.name, 32));
+        spans.push(Span::styled(name, MUTED));
         if upstream.ahead > 0 {
             spans.push(Span::styled(format!(" ↑{}", upstream.ahead), GREEN));
         }
         if upstream.behind > 0 {
             spans.push(Span::styled(format!(" ↓{}", upstream.behind), YELLOW));
         }
+    } else if let Some(name) = &app.refs.missing_upstream {
+        let text = format!(" → {} (missing)", fit(name, 32));
+        spans.push(Span::styled(text, YELLOW));
+    } else if app.refs.branch.is_some() {
+        spans.push(Span::styled(" (no upstream)", MUTED));
     }
     if let Some(name) = app.refs.unfinished {
         spans.push(Span::styled(format!("  {name} in progress"), YELLOW));

@@ -1,7 +1,7 @@
 //! Commands that change the repository, and the menus that lead to them.
 
 use super::{Action, App, Command, Event, Focus, Item, Picker, Prompt, Question, with_cancel};
-use crate::git::{Change, INDEX, Operation, Ref, RefKind, Repo, Resolution, Side};
+use crate::git::{Change, INDEX, Operation, Ref, RefKind, Remote, Repo, Resolution, Side};
 
 impl App {
     /// Starts an operation, or hands it to the main loop if it needs the terminal.
@@ -48,6 +48,28 @@ impl App {
                 } else {
                     Operation::new(&["tag", "-m", text, "--", &name, &oid], done).in_terminal()
                 }
+            }
+            Question::Remote => {
+                let title = format!("URL of {text}");
+                let question = Question::NewRemoteUrl(text.to_owned());
+                self.prompt = Some(Prompt::new(title, question));
+                return;
+            }
+            Question::NewRemoteUrl(name) => {
+                let args = ["remote", "add", "--", &name, text];
+                Operation::new(&args, format!("Added {name}, press f to fetch"))
+            }
+            Question::RemoteUrl(name) => {
+                let args = ["remote", "set-url", "--", &name, text];
+                Operation::new(&args, format!("{name} now points to {text}"))
+            }
+            Question::RemotePushUrl(name) => {
+                let args = ["remote", "set-url", "--push", "--", &name, text];
+                Operation::new(&args, format!("{name} now pushes to {text}"))
+            }
+            Question::RemoteName(name) => {
+                let args = ["remote", "rename", "--", &name, text];
+                Operation::new(&args, format!("Renamed {name} to {text}"))
             }
         };
         self.operate(operation);
@@ -174,6 +196,26 @@ impl App {
             let merge =
                 Operation::new(&["merge", "--no-edit", &name], format!("Merged {}", r.name));
             Some(Action::Operate(merge.in_terminal().moving_head()))
+        });
+    }
+
+    pub(super) fn pick_rebase(&mut self) {
+        let Some(branch) = self.refs.branch.clone() else {
+            self.notice = Some("Check out a branch first".into());
+            return;
+        };
+        self.pick_ref(format!("Rebase {branch} onto"), |r| {
+            if r.current {
+                return None;
+            }
+            let full = match r.kind {
+                RefKind::Local => format!("refs/heads/{}", r.name),
+                RefKind::Remote => format!("refs/remotes/{}", r.name),
+                RefKind::Tag => format!("refs/tags/{}", r.name),
+            };
+            let done = format!("Rebased {branch} onto {}", r.name);
+            let rebase = Operation::new(&["rebase", &full], done);
+            Some(Action::Operate(rebase.in_terminal().moving_head()))
         });
     }
 
@@ -392,6 +434,92 @@ impl App {
         }
     }
 
+    /// Shows where the remotes point, and the ways to change them.
+    pub(super) fn pick_remote(&mut self) {
+        let remotes = match self.repo.remote_urls() {
+            Ok(remotes) => remotes,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        let width = remotes.iter().map(|r| r.name.chars().count()).max();
+        let width = width.unwrap_or(0);
+        let mut items: Vec<Item> = remotes
+            .iter()
+            .map(|r| Item {
+                label: format!("{:width$}  {}", r.name, r.url),
+                hint: match &self.refs.upstream {
+                    Some(upstream) if upstream.remote == r.name => "upstream",
+                    _ if r.push_url.is_some() => "own push URL",
+                    _ => "",
+                }
+                .into(),
+                action: remote_menu(r),
+            })
+            .collect();
+        items.push(Item {
+            label: "Add a remote".into(),
+            hint: String::new(),
+            action: Action::Ask(Prompt::new("Name of the new remote", Question::Remote)),
+        });
+        self.picker = Some(Picker::new("Remotes", items));
+    }
+
+    /// Shows which remote branch the current one follows, and offers others.
+    pub(super) fn pick_upstream(&mut self) {
+        let Some(branch) = self.refs.branch.clone() else {
+            self.notice = Some("Check out a branch first".into());
+            return;
+        };
+        let upstream = self.refs.upstream.as_ref().map(|u| u.name.clone());
+        let missing = self.refs.missing_upstream.clone();
+        let title = match (&upstream, &missing) {
+            (Some(name), _) => format!("{branch} follows {name}"),
+            (None, Some(name)) => format!("{branch} follows {name}, which is missing"),
+            (None, None) => format!("{branch} has no upstream"),
+        };
+        let remotes = self.repo.remotes().unwrap_or_default();
+        let all = self.refs.all.iter();
+        let mut refs: Vec<&Ref> = all.filter(|r| r.kind == RefKind::Remote).collect();
+        // The current one comes first, then branches with the same name.
+        refs.sort_by_key(|r| {
+            let same = split_remote(&remotes, &r.name).is_some_and(|(_, name)| name == branch);
+            (Some(&r.name) != upstream.as_ref(), !same)
+        });
+        let mut items: Vec<Item> = refs
+            .into_iter()
+            .map(|r| {
+                let current = Some(&r.name) == upstream.as_ref();
+                let to = format!("--set-upstream-to=refs/remotes/{}", r.name);
+                let done = format!("{branch} now follows {}", r.name);
+                Item {
+                    label: r.name.clone(),
+                    hint: if current { "current" } else { "" }.into(),
+                    action: if current {
+                        Action::Cancel
+                    } else {
+                        Action::Operate(Operation::new(&["branch", &to, &branch], done))
+                    },
+                }
+            })
+            .collect();
+        if upstream.is_some() || missing.is_some() {
+            let done = format!("{branch} has no upstream now");
+            let unset = Operation::new(&["branch", "--unset-upstream", &branch], done);
+            items.push(Item {
+                label: "Remove the upstream setting".into(),
+                hint: String::new(),
+                action: Action::Operate(unset),
+            });
+        }
+        if items.is_empty() {
+            self.notice = Some(format!("{title}, press P to publish it"));
+        } else {
+            self.picker = Some(Picker::new(title, items));
+        }
+    }
+
     /// Stages what has the focus: everything, a file, a hunk or the selected lines.
     pub(super) fn stage(&mut self) {
         if !self.local_selected() {
@@ -563,6 +691,50 @@ impl App {
         let change = detail.select(file, lines, unstage);
         change.map_err(|e| e.to_string())
     }
+}
+
+fn remote_menu(remote: &Remote) -> Action {
+    let name = &remote.name;
+    let ask = |title: String, question, text: &str| {
+        Action::Ask(Prompt::new(title, question).with_text(text))
+    };
+    let mut options = vec![(
+        "Change URL".into(),
+        ask(
+            format!("New URL of {name}"),
+            Question::RemoteUrl(name.clone()),
+            &remote.url,
+        ),
+    )];
+    if let Some(url) = &remote.push_url {
+        options.push((
+            format!("Change push URL {url}"),
+            ask(
+                format!("New push URL of {name}"),
+                Question::RemotePushUrl(name.clone()),
+                url,
+            ),
+        ));
+    }
+    options.push((
+        "Rename".into(),
+        ask(
+            format!("New name of {name}"),
+            Question::RemoteName(name.clone()),
+            name,
+        ),
+    ));
+    options.push(("Copy URL".into(), Action::Copy(remote.url.clone())));
+    let remove = Operation::new(&["remote", "remove", "--", name], format!("Removed {name}"));
+    let remove = with_cancel(vec![(
+        "Remove it and its branches from here".into(),
+        Action::Operate(remove),
+    )]);
+    options.push((
+        "Remove".into(),
+        Action::Menu(format!("Remove {name}?"), remove),
+    ));
+    Action::Menu(format!("{name}  {}", remote.url), options)
 }
 
 /// Splits `origin/feat/x` into the remote and its branch. Remote names can have slashes too.

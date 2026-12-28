@@ -64,6 +64,7 @@ pub enum Command {
     PushTag,
     Resolve,
     Merge,
+    Rebase,
     CherryPick,
     Continue,
     Abort,
@@ -72,6 +73,8 @@ pub enum Command {
     Fetch,
     Pull,
     Push,
+    Remotes,
+    Upstream,
     Compact,
     Copy,
     Reload,
@@ -101,6 +104,7 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::PushTag, "Push tag", ""),
     (Command::Resolve, "Resolve conflict", "x"),
     (Command::Merge, "Merge into current branch", "m"),
+    (Command::Rebase, "Rebase current branch", "e"),
     (Command::CherryPick, "Cherry-pick this commit", ""),
     (Command::Continue, "Continue merge or rebase", ""),
     (Command::Abort, "Abort merge or rebase", ""),
@@ -109,6 +113,8 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Fetch, "Fetch all remotes", "f"),
     (Command::Pull, "Pull", "u"),
     (Command::Push, "Push", "P"),
+    (Command::Remotes, "Show or change remotes", "R"),
+    (Command::Upstream, "Show or change upstream", "t"),
     (Command::Compact, "Toggle lines between commits", "z"),
     (Command::Copy, "Copy commit SHA", "y"),
     (Command::Reload, "Reload repository", "r"),
@@ -122,6 +128,8 @@ pub enum Action {
     Operate(Operation),
     Resolve(String, Resolution),
     Menu(String, Vec<(String, Action)>),
+    Ask(Prompt),
+    Copy(String),
     Cancel,
 }
 
@@ -134,9 +142,20 @@ pub enum Question {
     Tag(String),
     /// Message of the tag with this name, for this commit.
     TagMessage(String, String),
+    /// Name of a new remote.
+    Remote,
+    /// URL of the new remote with this name.
+    NewRemoteUrl(String),
+    /// New URL of this remote.
+    RemoteUrl(String),
+    /// New push URL of this remote.
+    RemotePushUrl(String),
+    /// New name of this remote.
+    RemoteName(String),
 }
 
 /// Asks for a line of text.
+#[derive(Clone, Debug)]
 pub struct Prompt {
     pub title: String,
     pub text: String,
@@ -150,6 +169,11 @@ impl Prompt {
             text: String::new(),
             question,
         }
+    }
+
+    fn with_text(mut self, text: &str) -> Self {
+        self.text = text.to_owned();
+        self
     }
 
     fn optional(&self) -> bool {
@@ -742,6 +766,7 @@ impl App {
             Command::PushTag => self.pick_tag_to_push(),
             Command::Resolve => self.pick_resolution(),
             Command::Merge => self.pick_merge(),
+            Command::Rebase => self.pick_rebase(),
             Command::CherryPick => self.cherry_pick(),
             Command::Continue => self.continue_unfinished(),
             Command::Abort => self.abort_unfinished(),
@@ -760,6 +785,8 @@ impl App {
             }
             Command::Pull => self.pull(),
             Command::Push => self.push(),
+            Command::Remotes => self.pick_remote(),
+            Command::Upstream => self.pick_upstream(),
             Command::Compact => {
                 self.compact = !self.compact;
                 self.select(self.selected);

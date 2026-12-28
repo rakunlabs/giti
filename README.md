@@ -88,12 +88,17 @@ Select `Uncommitted changes` or `Staged changes` at the top of the graph. `s` st
 | `B` `T` | Create a branch or a tag at the selected commit |
 | `D` | Delete a branch or tag, here or on the remote |
 | `m` | Merge into the current branch |
+| `e` | Rebase the current branch onto another branch or a tag |
 | `S` `U` | Stash all changes, show stashes |
 | `f` `u` `P` | Fetch, pull, push |
+| `R` | Show where the remotes point. Add, rename or remove one, or change its URL. |
+| `t` | Show which remote branch the current one follows, or change it |
 
 Pushing a tag, cherry-pick, and continuing or aborting a merge or rebase, are in the command list.
 
-giti asks before it deletes a branch or tag, drops a stash, aborts a merge or force pushes. A force push only replaces the remote commits it showed you. If someone pushed in the meantime, it fails.
+The bottom line shows the current branch and its upstream, such as `main → origin/main`, with the commits to push (`↑`) and pull (`↓`).
+
+giti asks before it deletes a branch or tag, removes a remote, drops a stash, aborts a merge or force pushes. A force push only replaces the remote commits it showed you. If someone pushed in the meantime, it fails.
 
 ### Conflicts
 
