@@ -150,7 +150,7 @@ pub fn draw_picker(buf: &mut Buffer, picker: &Picker, area: Rect) -> (u16, u16) 
         .iter()
         .position(|row| matches!(row, Ok((n, _)) if *n == picker.selected));
     let offset = (selected.unwrap_or(0) + 1).saturating_sub(list.height.into());
-    for (y, row) in (list.y..list.bottom()).zip(&rows[offset..]) {
+    for (y, row) in (list.y..list.bottom()).zip(rows.iter().skip(offset)) {
         let (n, i) = match *row {
             Ok(item) => item,
             Err(name) => {

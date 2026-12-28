@@ -11,6 +11,17 @@ use super::{Detail, DetailLine, LineKind, Repo, WORKTREE, clean};
 
 const MAX_ENTRIES: &str = "--max-count=500";
 
+/// Lists commits with the files they change, for `parse_found`.
+const LIST_FILES: &[&str] = &[
+    "log",
+    "--name-only",
+    "--no-color",
+    "--no-show-signature",
+    "--no-ext-diff",
+    MAX_ENTRIES,
+    "--format=%x01%H%x1f%as%x1f%an%x1f%s",
+];
+
 /// The commit that last changed a line.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Origin {
@@ -18,6 +29,8 @@ pub struct Origin {
     pub oid: Option<String>,
     pub author: String,
     pub time: i64,
+    /// The path of the file in that commit.
+    pub path: String,
 }
 
 /// A commit that changed a file, and the file's path at that time.
@@ -54,6 +67,12 @@ impl Repo {
             Ok(oid) => Ok(oid.trim().to_owned()),
             Err(_) => bail!("{text} is not a commit here"),
         }
+    }
+
+    /// How many commits of HEAD are on no remote branch, as far as the last fetch knows.
+    pub fn unshared(&self) -> Result<usize> {
+        let count = self.output(&["rev-list", "--count", "HEAD", "--not", "--remotes"])?;
+        Ok(count.trim().parse()?)
     }
 
     /// What `range` changes, written as `base...tip`.
@@ -99,39 +118,22 @@ impl Repo {
 
     /// Commits that changed a file, following it through renames.
     pub fn file_history(&self, revision: &str, path: &str) -> Result<Vec<FileCommit>> {
-        let text = self.output(&[
-            "log",
-            "--follow",
-            "--name-only",
-            "--no-color",
-            "--no-show-signature",
-            "--no-ext-diff",
-            MAX_ENTRIES,
-            "--format=%x01%H%x1f%as%x1f%an%x1f%s",
-            revision,
-            "--",
-            path,
-        ])?;
+        let args = ["--follow", revision, "--", path];
+        let text = self.output(&[LIST_FILES, &args].concat())?;
         Ok(parse_found(&text, path))
     }
 
     /// Commits on any branch that added or removed `text`. Case matters if it has capitals.
     pub fn commits_changing(&self, text: &str) -> Result<Vec<FileCommit>> {
         let pickaxe = format!("-S{text}");
-        let mut args = vec![
-            "log",
-            "--name-only",
-            "--no-color",
-            "--no-show-signature",
-            "--no-ext-diff",
+        let mut args = LIST_FILES.to_vec();
+        args.extend([
             "--no-textconv",
-            MAX_ENTRIES,
-            "--format=%x01%H%x1f%as%x1f%an%x1f%s",
             "--branches",
             "--remotes",
             "--tags",
             &pickaxe,
-        ];
+        ]);
         if !text.chars().any(char::is_uppercase) {
             args.push("-i");
         }
@@ -263,6 +265,8 @@ fn parse_blame(text: &str) -> Vec<DetailLine> {
                 origin.author = clean(author);
             } else if let Some(time) = line.strip_prefix("author-time ") {
                 origin.time = time.parse().unwrap_or(0);
+            } else if let Some(path) = line.strip_prefix("filename ") {
+                origin.path = unquote(path);
             }
         }
     }

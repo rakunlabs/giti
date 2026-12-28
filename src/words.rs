@@ -7,6 +7,8 @@ use crate::git::{Detail, LineKind};
 /// Larger blocks are rewritten code, where comparing line by line says little.
 const MAX_LINES: usize = 40;
 const MAX_WORDS: usize = 150;
+/// Limits the work for one block, in pairs of words.
+const MAX_WORK: usize = 1_000_000;
 
 pub type Ranges = Vec<Range<usize>>;
 
@@ -27,11 +29,12 @@ pub fn changed_words(detail: &Detail, at: usize) -> Vec<(usize, Ranges)> {
     let small = |kind| of_kind(kind).take(MAX_LINES + 1).count() <= MAX_LINES;
     if small(LineKind::Delete) && small(LineKind::Add) {
         let mut added = of_kind(LineKind::Add);
+        let mut work = 0;
         for old in of_kind(LineKind::Delete) {
             let text = &detail.lines[old].text;
             let mut rest = added.clone();
             let found = rest.find_map(|new| {
-                let (a, b) = compare(text, &detail.lines[new].text)?;
+                let (a, b) = compare(text, &detail.lines[new].text, &mut work)?;
                 Some((new, a, b))
             });
             if let Some((new, a, b)) = found {
@@ -45,9 +48,10 @@ pub fn changed_words(detail: &Detail, at: usize) -> Vec<(usize, Ranges)> {
 }
 
 /// Finds what differs, or `None` if the lines have too little in common.
-fn compare(old: &str, new: &str) -> Option<(Ranges, Ranges)> {
+fn compare(old: &str, new: &str, work: &mut usize) -> Option<(Ranges, Ranges)> {
     let (a, b) = (split_words(old), split_words(new));
-    if a.len() > MAX_WORDS || b.len() > MAX_WORDS {
+    *work += a.len() * b.len();
+    if a.len() > MAX_WORDS || b.len() > MAX_WORDS || *work > MAX_WORK {
         return None;
     }
     // The longest common part of what follows each pair of words.
@@ -139,11 +143,11 @@ mod tests {
     #[test]
     fn changed_words_are_found() {
         let (old, new) = ("let ğ = old_name(1);", "let ğ = new_name(1, 2);");
-        let (a, b) = compare(old, new).unwrap();
+        let (a, b) = compare(old, new, &mut 0).unwrap();
         assert_eq!(parts(old, &a), ["old_name"]);
         assert_eq!(parts(new, &b), ["new_name", ", 2"]);
-        assert_eq!(compare("return None;", "for x in list {"), None);
-        assert_eq!(compare("", "new"), None);
+        assert_eq!(compare("return None;", "for x in list {", &mut 0), None);
+        assert_eq!(compare("", "new", &mut 0), None);
     }
 
     #[test]

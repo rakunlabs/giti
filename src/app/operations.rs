@@ -119,15 +119,10 @@ impl App {
         }
         let amend = Operation::new(&["commit", "--amend"], "Amended the last commit");
         let amend = amend.in_terminal().moving_head();
-        match &self.refs.upstream {
-            Some(upstream) if upstream.ahead == 0 => {
-                let title = format!("This commit is already in {}", upstream.name);
-                self.confirm(
-                    title,
-                    vec![("Amend it anyway".into(), Action::Operate(amend))],
-                );
-            }
-            _ => self.operate(amend),
+        match self.rewriting(1, amend) {
+            Action::Menu(title, options) => self.menu(title, options),
+            Action::Operate(amend) => self.operate(amend),
+            _ => {}
         }
     }
 

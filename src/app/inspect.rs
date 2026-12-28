@@ -182,9 +182,18 @@ impl App {
         let Some(detail) = self.loaded_detail() else {
             return;
         };
+        // A comparison shows the files of its second commit.
+        let shown = match self.view.as_ref().map(|v| v.key.as_str()) {
+            Some(key) if key.contains(':') => {
+                self.notice = Some("This is the blame already".into());
+                return;
+            }
+            Some(key) => key.split_once("...").map_or(key, |(_, tip)| tip),
+            None => commit.as_str(),
+        };
         let change = &detail.files[file];
-        let (revision, old_side) = match (commit.as_str(), change.status) {
-            (_, '?') => {
+        let (revision, old_side) = match (shown, change.status) {
+            (_, '?') | (WORKTREE | INDEX, 'A') => {
                 self.notice = Some("No commit has this file yet".into());
                 return;
             }
@@ -222,9 +231,8 @@ impl App {
         let Some(origin) = line.and_then(|l| l.origin.clone()) else {
             return false;
         };
-        let path = detail.files[0].sources[0].clone();
         match &origin.oid {
-            Some(oid) => self.goto_file(oid.clone(), path),
+            Some(oid) => self.goto_file(oid.clone(), origin.path.clone()),
             None => self.notice = Some("This line is not committed yet".into()),
         }
         true

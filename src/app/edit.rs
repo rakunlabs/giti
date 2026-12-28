@@ -277,20 +277,21 @@ impl App {
         Ok((title, options))
     }
 
-    /// Asks first if the rewrite changes commits that are already in the upstream.
+    /// Asks first if the rewrite changes commits that others may already have.
     /// `count` is how many commits it changes, from HEAD down.
-    fn rewriting(&self, count: usize, operation: Operation) -> Action {
+    pub(super) fn rewriting(&self, count: usize, operation: Operation) -> Action {
         // The list of commits would leave out any that were added since.
         let head = self.refs.head.as_deref().unwrap_or_default();
         let operation = operation.expecting("HEAD", head);
-        match &self.refs.upstream {
-            Some(upstream) if count > upstream.ahead => {
-                let title = format!("This changes commits already in {}", upstream.name);
-                let anyway = vec![("Do it anyway".into(), Action::Operate(operation))];
-                Action::Menu(title, with_cancel(anyway))
-            }
-            _ => Action::Operate(operation),
-        }
+        let place = match &self.refs.upstream {
+            Some(upstream) if count > upstream.ahead => upstream.name.as_str(),
+            // A new branch has no upstream yet, but starts with commits from another one.
+            _ if self.repo.unshared().is_ok_and(|unshared| count > unshared) => "a remote branch",
+            _ => return Action::Operate(operation),
+        };
+        let title = format!("This changes commits already in {place}");
+        let anyway = vec![("Do it anyway".into(), Action::Operate(operation))];
+        Action::Menu(title, with_cancel(anyway))
     }
 
     fn commit(&self, oid: &str) -> Option<&Commit> {

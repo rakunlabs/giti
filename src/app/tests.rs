@@ -1,9 +1,11 @@
 use super::operations::split_remote;
 use super::*;
+use crate::git::LineKind;
 use crossterm::event::KeyCode;
 use std::path::Path;
 use std::process::Command as Process;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Process::new("git").arg("-C").arg(dir).args(args).output();
@@ -92,20 +94,19 @@ impl Session {
             }
             let event = self.events.recv_timeout(Duration::from_secs(10)).unwrap();
             let epoch = self.app.epoch.load(Ordering::Relaxed);
-            let selected = self.app.commits.get(self.app.selected);
+            let shown = self.app.shown_key().map(str::to_owned);
             match &event {
                 Event::Poll(e, ..) if *e == epoch => polled = true,
                 Event::Detail(e, oid, _) if *e == epoch => {
-                    fresh = selected.is_some_and(|c| c.oid == *oid);
+                    fresh = shown.as_ref() == Some(oid);
                 }
                 _ => {}
             }
-            let selected = selected.map(|c| c.oid.clone());
             self.app.handle(event);
             if self.app.epoch.load(Ordering::Relaxed) != epoch {
                 (polled, fresh) = (false, false);
             }
-            if self.app.commits.get(self.app.selected).map(|c| &c.oid) != selected.as_ref() {
+            if self.app.shown_key() != shown.as_deref() {
                 fresh = false;
             }
         }
@@ -984,4 +985,149 @@ fn remote_names_can_have_slashes() {
     );
     assert_eq!(split_remote(&remotes, "team/y"), Some(("team", "y")));
     assert_eq!(split_remote(&remotes, "other/y"), None);
+}
+
+#[test]
+fn rewriting_shared_commits_asks_first_on_a_new_branch() {
+    let mut s = Session::new();
+    commit(&s.work(), "a", "a");
+    commit(&s.work(), "b", "b");
+    s.press("r");
+    s.press("g");
+    s.press("P");
+    s.press("Bfeat\n");
+    s.press("A");
+    s.choose("Cancel");
+    s.press("E");
+    s.choose("Squash into a");
+    s.choose("Cancel");
+    assert_eq!(subjects(&s.work()), "b a first");
+    commit(&s.work(), "c", "c");
+    s.press("r");
+    s.press("g");
+    s.press("E");
+    s.choose("Drop it");
+    s.choose("Drop it");
+    assert!(
+        s.app.picker.is_none(),
+        "a commit of our own needs no warning"
+    );
+    assert_eq!(subjects(&s.work()), "b a first");
+}
+
+#[test]
+fn a_blame_leads_to_the_old_name_of_a_file() {
+    let mut s = Session::new();
+    let work = s.work();
+    std::fs::write(work.join("another"), "x").unwrap();
+    commit(&work, "old", "one\ntwo\nthree\nfour\n");
+    git(&work, &["mv", "old", "new"]);
+    git(&work, &["commit", "-qm", "rename"]);
+    s.press("r");
+    s.press("g");
+    s.press("w");
+    s.app.diff_cursor = 1;
+    s.press("\n");
+    let file = s.app.current_file().unwrap();
+    assert_eq!(s.app.loaded_detail().unwrap().files[file].path, "old");
+
+    std::fs::write(work.join("fresh"), "x\n").unwrap();
+    git(&work, &["add", "fresh"]);
+    s.press("r");
+    s.app.focus = Focus::Graph;
+    s.press("g");
+    s.press("w");
+    assert!(s.app.view.is_none());
+    assert!(s.app.notice.as_ref().unwrap().contains("No commit"));
+}
+
+#[test]
+fn a_reload_keeps_the_place_deep_in_the_history() {
+    let mut s = Session::new();
+    s.app.focus = Focus::Diff;
+    let head = s.app.refs.head.clone().unwrap();
+    s.app.diff_cursor = 3;
+    // Only newer commits have arrived so far.
+    s.app.target = Some(head);
+    s.app.loading = true;
+    s.app.commits[0].oid = "f".repeat(40);
+    s.app.request_detail();
+    assert_eq!(s.app.diff_cursor, 3);
+}
+
+/// Presses random keys to find states that crash or put the cursor out of the diff.
+#[test]
+fn random_keys_do_no_harm() {
+    use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend};
+    let keys: Vec<char> = "/nN<>bHpc[]:|iLwaFysvdCASUxoBTDmeVXEZPRt!zrjkgGJKhl+-? 123abxHEAD~"
+        .chars()
+        .collect();
+    let special = [
+        KeyCode::Enter,
+        KeyCode::Enter,
+        KeyCode::Esc,
+        KeyCode::Tab,
+        KeyCode::Left,
+        KeyCode::Delete,
+        KeyCode::Backspace,
+        KeyCode::Down,
+        KeyCode::PageDown,
+    ];
+    let mouse = [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+        MouseEventKind::ScrollDown,
+    ];
+    let sizes = [(130, 40), (70, 12), (24, 8), (3, 2)];
+    for seed in 1..=3u64 {
+        let mut s = Session::new();
+        let work = s.work();
+        commit(&work, "a.rs", "fn one() {}\n日本\nsame\n");
+        git(&work, &["checkout", "-qb", "feat"]);
+        commit(&work, "a.rs", "fn two() {}\n日本\nsame\n");
+        git(&work, &["checkout", "-q", "main"]);
+        commit(&work, "a.rs", "fn three() {}\n\t日本 x\nsame");
+        std::fs::write(work.join("f"), "changed\n").unwrap();
+        std::fs::write(work.join("new"), "n\nm\n").unwrap();
+        s.press("r");
+        let mut state = seed * 7919;
+        let mut random = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for step in 0..150 {
+            let event = match random(10) {
+                0..=2 => Input::Key(special[random(special.len())].into()),
+                3 => {
+                    let code = KeyCode::Char(['p', 'd', 'u', 'w', 'k'][random(5)]);
+                    Input::Key(KeyEvent::new(code, KeyModifiers::CONTROL))
+                }
+                4 => Input::Mouse(MouseEvent {
+                    kind: mouse[random(mouse.len())],
+                    column: random(130) as u16,
+                    row: random(40) as u16,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                _ => Input::Key(KeyCode::Char(keys[random(keys.len())]).into()),
+            };
+            s.app.handle(Event::Input(event));
+            let (width, height) = sizes[random(sizes.len())];
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut s.app))
+                .unwrap();
+            if random(3) == 0 {
+                s.settle();
+            }
+            let inside = s.app.diff_cursor <= s.app.last_line();
+            assert!(
+                inside || s.app.loaded_detail().is_none(),
+                "seed {seed}, step {step}"
+            );
+        }
+    }
 }

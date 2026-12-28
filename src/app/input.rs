@@ -3,7 +3,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 
-use super::{Action, App, Command, Focus, Search, commands};
+use super::commands::commands;
+use super::{Action, App, Command, Focus, Search};
 
 impl App {
     pub(super) fn key(&mut self, key: KeyEvent) {
