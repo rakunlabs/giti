@@ -29,10 +29,10 @@ curl -fsSL https://raw.githubusercontent.com/rakunlabs/giti/main/install.sh | GI
 To update later, run:
 
 ```sh
-giti update
+giti --update
 ```
 
-It installs the latest release over the current one, after checking its checksum. If giti is installed for all users, use `sudo giti update`. giti never looks for updates by itself.
+It installs the latest release over the current one, after checking its checksum. If giti is installed for all users, use `sudo giti --update`. giti never looks for updates by itself.
 
 On Windows, download `giti-windows-x86_64.zip` from the [latest release](https://github.com/rakunlabs/giti/releases/latest) and put `giti.exe` in a folder in your `PATH`.
 

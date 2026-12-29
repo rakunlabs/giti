@@ -22,27 +22,17 @@ const HELP: &str = "\
 giti - a Git client for the terminal
 
 Usage: giti [PATH]
-       giti update
 
 PATH is any folder in a repository. It defaults to the current folder.
-`giti update` installs the latest release. For a folder of that name, use ./update.
 
 Options:
   -h, --help       Show this help
   -V, --version    Show the version
+      --update     Install the latest release
       --licenses   Show the licenses of the bundled syntax definitions";
 
 fn main() -> Result<()> {
     let mut path = None;
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "update")
-    {
-        if std::env::args_os().len() > 2 {
-            bail!("update takes no options, see giti --help");
-        }
-        return update::update();
-    }
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("-h" | "--help") => {
@@ -53,6 +43,7 @@ fn main() -> Result<()> {
                 println!("giti {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            Some("--update") => return update::update(),
             Some("--licenses") => {
                 println!("{}", two_face::acknowledgement::listing().to_md());
                 return Ok(());

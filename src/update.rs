@@ -173,7 +173,7 @@ impl Staging {
             let hint = if cfg!(windows) {
                 "try it in a terminal that runs as administrator"
             } else {
-                "if giti is installed for all users, try sudo giti update"
+                "if giti is installed for all users, try sudo giti --update"
             };
             format!("could not write to {}, {hint}", folder.display())
         })?;
