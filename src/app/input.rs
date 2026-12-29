@@ -95,6 +95,7 @@ impl App {
                         self.notice = Some(format!("Copied {text}"));
                         self.clipboard = Some(text);
                     }
+                    Some(Action::Set(name, on, everywhere)) => self.set(name, on, everywhere),
                     Some(Action::Cancel) | None => {}
                 }
             }

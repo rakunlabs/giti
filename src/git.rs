@@ -191,6 +191,10 @@ pub struct Repo {
     index: Arc<Mutex<()>>,
 }
 
+/// Settings of giti, kept in git's own configuration.
+pub const GPG_SIGN: &str = "giti.gpgSign";
+pub const SIGN_OFF: &str = "giti.signOff";
+
 impl Repo {
     pub fn open(path: &Path) -> Result<Self> {
         let rev_parse = |arg: &str| -> Result<String> {
@@ -432,10 +436,56 @@ impl Repo {
         Ok(())
     }
 
+    fn config(&self, args: &[&str]) -> Command {
+        let mut command = self.git();
+        command.arg("config").args(args);
+        if cfg!(test) {
+            // Tests must not change the settings of whoever runs them.
+            command.env("GIT_CONFIG_GLOBAL", self.root.join(".git/global"));
+        }
+        command
+    }
+
+    fn setting(&self, name: &str) -> Option<bool> {
+        let output = self.config(&["--type=bool", "--get", name]).output().ok()?;
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    }
+
+    /// Whether giti signs commits with GPG. Without a choice of its own, git's setting counts.
+    pub fn signs(&self) -> bool {
+        let own = self.setting(GPG_SIGN);
+        own.or_else(|| self.setting("commit.gpgSign"))
+            .unwrap_or(false)
+    }
+
+    /// Whether giti adds a Signed-off-by line to commits.
+    pub fn signs_off(&self) -> bool {
+        self.setting(SIGN_OFF).unwrap_or(false)
+    }
+
+    /// Changes a setting for this repository, or for all of them.
+    pub fn set(&self, name: &str, on: bool, everywhere: bool) -> Result<()> {
+        let scope = if everywhere { "--global" } else { "--local" };
+        let output = self.config(&[scope, name, &on.to_string()]).output()?;
+        if !output.status.success() {
+            bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        if everywhere {
+            // A choice for this repository would hide the new one. Usually there is none.
+            self.config(&["--local", "--unset-all", name]).output()?;
+        }
+        Ok(())
+    }
+
     /// The command for an operation, with git's normal settings and the caller's terminal.
     pub fn command(&self, operation: &Operation) -> Command {
         let mut command = Command::new("git");
-        command.arg("-C").arg(&self.root).args(&operation.args);
+        command.arg("-C").arg(&self.root);
+        // A setting also reaches the commits that a rebase or a merge makes.
+        if let Some(sign) = self.setting(GPG_SIGN) {
+            command.args(["-c", &format!("commit.gpgSign={sign}")]);
+        }
+        command.args(&operation.args);
         command.envs(operation.env.iter().map(|(name, value)| (name, value)));
         command
     }

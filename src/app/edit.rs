@@ -107,7 +107,7 @@ impl App {
             self.notice = Some("Select a commit first".into());
             return;
         };
-        let mut args = vec!["revert", "--no-edit"];
+        let mut args = self.signing_off(&["revert", "--no-edit"]);
         if commit.parents.len() > 1 {
             args.extend(["-m", "1"]);
         }

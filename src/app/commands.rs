@@ -25,6 +25,7 @@ pub enum Command {
     Discard,
     Commit,
     Amend,
+    Signing,
     Checkout,
     NewBranch,
     Delete,
@@ -124,6 +125,11 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (Command::Discard, "Discard changes (restore)", "d"),
             (Command::Commit, "Commit staged changes", "C"),
             (Command::Amend, "Amend last commit", "A"),
+            (
+                Command::Signing,
+                "Sign commits: GPG and sign-off (-S, -s)",
+                "",
+            ),
             (Command::Stash, "Stash all changes", "S"),
             (Command::Stashes, "Show stashes", "U"),
             (Command::Resolve, "Resolve conflict", "x"),
@@ -263,6 +269,7 @@ impl App {
             Command::Discard => self.pick_discard(),
             Command::Commit => self.commit_staged(),
             Command::Amend => self.amend(),
+            Command::Signing => self.pick_signing(),
             Command::Checkout => self.pick_checkout(),
             Command::NewBranch => {
                 let (oid, short) = self.selected_revision();

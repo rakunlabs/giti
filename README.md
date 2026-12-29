@@ -88,7 +88,9 @@ Select `Uncommitted changes` or `Staged changes` at the top of the graph. `s` st
 | Diff | The hunk under the cursor |
 | Diff, after selecting lines with `v` | Only those lines |
 
-`C` commits and `A` amends the last commit. `d` discards what has the focus in `Uncommitted changes`, after asking. Both `C` and `A` open your editor and run your hooks and signing as usual.
+`C` commits and `A` amends the last commit. `d` discards what has the focus in `Uncommitted changes`, after asking. Both `C` and `A` open your editor and run your hooks as usual.
+
+If you use `git commit -s -S`, choose `Sign commits` in the command list. It turns GPG signatures and `Signed-off-by` lines on or off, for this repository or for all of them. Signatures also apply to the commits that a rebase, merge or other command in giti makes. giti keeps the choice in your git config as `giti.gpgSign` and `giti.signOff`, so `git` itself doesn't change. Without a choice, giti follows `commit.gpgSign`.
 
 ![Selected lines in the diff of uncommitted changes](docs/stage.png)
 

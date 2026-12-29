@@ -637,6 +637,46 @@ fn commits_are_reworded_squashed_fixed_up_and_dropped() {
 }
 
 #[test]
+fn commits_are_signed_on_request() {
+    let mut s = Session::new();
+    let work = s.work();
+    let line = "Signed-off-by: Ada <ada@example.com>";
+    let body = |revision: &str| git(&work, &["log", "-1", "--format=%b", revision]);
+    let set = |s: &mut Session, what: &str, turn: &str| {
+        s.app.run(Command::Signing);
+        s.choose(what);
+        s.choose(turn);
+    };
+    set(&mut s, "Signed-off-by", "Turn on in this repository");
+    s.press("A");
+    assert_eq!(body("HEAD"), line);
+    s.press("A");
+    assert_eq!(body("HEAD"), line, "it is only added once");
+    s.press("V");
+    assert!(body("HEAD").contains(line));
+
+    // The choice for all repositories replaces the one for this repository.
+    set(&mut s, "Signed-off-by", "Turn off in all repositories");
+    assert!(!s.app.repo.signs_off());
+    s.press("V");
+    assert!(!body("HEAD").contains(line));
+
+    // Without a working GPG, commits only succeed if they aren't signed.
+    git(&work, &["config", "gpg.program", "false"]);
+    std::fs::write(work.join("f"), "signed").unwrap();
+    git(&work, &["add", "."]);
+    s.press("r");
+    let head = s.app.refs.head.clone();
+    set(&mut s, "GPG", "Turn on in all repositories");
+    s.press("A");
+    assert_eq!(s.app.refs.head, head);
+    git(&work, &["config", "commit.gpgSign", "true"]);
+    set(&mut s, "GPG", "Turn off in this repository");
+    s.press("A");
+    assert_ne!(s.app.refs.head, head);
+}
+
+#[test]
 fn marked_commits_are_combined() {
     let mut s = Session::new();
     let work = s.work();
@@ -1077,6 +1117,7 @@ fn commands_are_found_by_their_git_names() {
         ("reflog", Command::Undo),
         ("fixup", Command::Edit),
         ("rebase -i", Command::Edit),
+        ("sign", Command::Signing),
         ("combine", Command::Mark),
         ("switch", Command::Checkout),
         ("checkout", Command::Checkout),

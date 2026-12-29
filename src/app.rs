@@ -86,6 +86,8 @@ pub enum Action {
     Open(String),
     OpenWorktree(PathBuf),
     Copy(String),
+    /// Turns this setting on or off, and with `true` at the end for all repositories.
+    Set(&'static str, bool, bool),
     Cancel,
 }
 

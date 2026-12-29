@@ -1,7 +1,9 @@
 //! Commands that change the repository, and the menus that lead to them.
 
 use super::{Action, App, Command, Event, Focus, Item, Picker, Prompt, Question, with_cancel};
-use crate::git::{Change, INDEX, Operation, Ref, RefKind, Remote, Repo, Resolution, Side};
+use crate::git::{
+    Change, GPG_SIGN, INDEX, Operation, Ref, RefKind, Remote, Repo, Resolution, SIGN_OFF, Side,
+};
 
 impl App {
     /// Starts an operation, or hands it to the main loop if it needs the terminal.
@@ -108,8 +110,64 @@ impl App {
             self.notice = Some("Nothing is staged, press s on a change first".into());
             return;
         }
-        let commit = Operation::new(&["commit"], "Committed");
+        let args = self.signing_off(&["commit"]);
+        let commit = Operation::new(&args, "Committed");
         self.operate(commit.in_terminal().moving_head());
+    }
+
+    /// Adds the option for a Signed-off-by line, if the user wants one.
+    pub(super) fn signing_off<'a>(&self, args: &[&'a str]) -> Vec<&'a str> {
+        let mut args = args.to_vec();
+        if self.repo.signs_off() {
+            args.push("--signoff");
+        }
+        args
+    }
+
+    /// Shows how commits are signed, and offers to change it.
+    pub(super) fn pick_signing(&mut self) {
+        let settings = [
+            ("Sign with GPG (-S)", GPG_SIGN, self.repo.signs()),
+            ("Add Signed-off-by (-s)", SIGN_OFF, self.repo.signs_off()),
+        ];
+        let items = settings.map(|(label, name, on)| {
+            let turn = if on { "Turn off" } else { "Turn on" };
+            let options = vec![
+                (
+                    format!("{turn} in this repository"),
+                    Action::Set(name, !on, false),
+                ),
+                (
+                    format!("{turn} in all repositories"),
+                    Action::Set(name, !on, true),
+                ),
+            ];
+            Item {
+                label: label.into(),
+                hint: if on { "on" } else { "off" }.into(),
+                action: Action::Menu(label.into(), options),
+            }
+        });
+        self.picker = Some(Picker::new("Commits made in giti", items.into()));
+    }
+
+    pub(super) fn set(&mut self, name: &'static str, on: bool, everywhere: bool) {
+        if let Err(e) = self.repo.set(name, on, everywhere) {
+            self.error = Some(e.to_string());
+            return;
+        }
+        let what = if name == GPG_SIGN {
+            "GPG signing"
+        } else {
+            "Sign-off"
+        };
+        let state = if on { "on" } else { "off" };
+        let place = if everywhere {
+            "in all repositories"
+        } else {
+            "in this repository"
+        };
+        self.notice = Some(format!("{what} is {state} {place}"));
     }
 
     pub(super) fn amend(&mut self) {
@@ -117,7 +175,8 @@ impl App {
             self.notice = Some("There is no commit to amend".into());
             return;
         }
-        let amend = Operation::new(&["commit", "--amend"], "Amended the last commit");
+        let args = self.signing_off(&["commit", "--amend"]);
+        let amend = Operation::new(&args, "Amended the last commit");
         let amend = amend.in_terminal().moving_head();
         match self.rewriting(1, amend) {
             Action::Menu(title, options) => self.menu(title, options),
@@ -204,6 +263,7 @@ impl App {
     pub(super) fn pick_merge(&mut self) {
         let into = self.refs.branch.as_deref().unwrap_or("HEAD");
         let names: Vec<String> = self.refs.all.iter().map(|r| r.name.clone()).collect();
+        let merge = self.signing_off(&["merge", "--no-edit"]);
         self.pick_ref(format!("Merge into {into}"), |r| {
             if r.current {
                 return None;
@@ -214,8 +274,8 @@ impl App {
             } else {
                 r.full_name()
             };
-            let merge =
-                Operation::new(&["merge", "--no-edit", &name], format!("Merged {}", r.name));
+            let args = [&merge[..], &[&name]].concat();
+            let merge = Operation::new(&args, format!("Merged {}", r.name));
             Some(Action::Operate(merge.in_terminal().moving_head()))
         });
     }
