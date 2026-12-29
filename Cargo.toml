@@ -1,6 +1,6 @@
 [package]
 name = "giti"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.88"
 description = "A terminal Git client that puts the commit graph first"
